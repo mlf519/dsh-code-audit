@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { rescheduleAfterRun } from './schedule.js'
 import { findDshSkillMirror, invalidateDshSkills, syncSkillToDsh } from './dshskills.js'
+import { buildTaskReport } from './report.js'
 import { skillPromptContent } from './skillpack.js'
 import { clip, nowIso } from './util.js'
 
@@ -35,17 +36,24 @@ export class AuditRunner {
     this.sessionRuns = new Map()
     /** child sessionId -> runId, so child events count towards the parent run. */
     this.childRuns = new Map()
-    // Paused runs only live in memory. Records left over from a previous
-    // process can never be resumed, so close them instead of showing a stuck
-    // "已暂停" state.
+    // Paused runs only live in memory: after a restart the live agent is gone,
+    // but the persisted session can be loaded again. Surface the record as
+    // interrupted so the user can continue from the breakpoint.
     for (const run of store.pausedRuns()) {
       store.updateRun(run.id, {
-        status: 'cancelled',
+        status: 'interrupted',
         finished_at: nowIso(),
-        error: '插件重启，暂停的会话已失效，请重新运行任务',
+        error: '插件重启，审计已意外中断；可点击「继续」在原会话恢复',
+        progress: {
+          ...(run.progress ?? {}),
+          stage: '意外中断',
+          note: '插件重启导致审计中断，可断点继续',
+          retry: null,
+          updatedAt: nowIso(),
+        },
       })
       const task = store.getTask(run.task_id)
-      if (task && task.status === 'paused') store.updateTask(task.id, { status: 'cancelled' })
+      if (task && task.status === 'paused') store.updateTask(task.id, { status: 'interrupted' })
     }
   }
 
@@ -85,6 +93,77 @@ export class AuditRunner {
       maxConcurrent: Concurrency(
         this.store.getSetting('subagentMaxConcurrent', this.config.subagentMaxConcurrent ?? 3),
       ),
+    }
+  }
+
+  /** Shared in-memory bookkeeping for a run (fresh start or breakpoint resume). */
+  buildEntry({
+    handle,
+    taskId,
+    sessionId,
+    auditMode,
+    subagentAudit,
+    promptNames,
+    progress,
+    typeStates = null,
+    createUserMessage,
+    summary = '',
+  }) {
+    return {
+      handle,
+      taskId,
+      sessionId,
+      assistantText: '',
+      summary,
+      cancelRequested: false,
+      pauseRequested: false,
+      retryTimer: null,
+      finishTimer: null,
+      nudges: 0,
+      summaryNudges: 0,
+      retries: 0,
+      createUserMessage,
+      error: null,
+      progressTimer: null,
+      promptNames,
+      donePrompts: [],
+      auditMode,
+      subagentAudit,
+      // Skill 模式没有自己的类型清单，但 Skill 也可能派生子 agent，同样需要监控。
+      monitorChildren: subagentAudit || auditMode === 'skill',
+      subagentConfig: this.subagentConfig(),
+      children: new Map(),
+      typeStates,
+      childPoll: null,
+      idleWaiting: false,
+      progress,
+    }
+  }
+
+  /** Provider/model and host setup shared by start and breakpoint resume. */
+  async prepareAgentEnv(task) {
+    const selection = this.resolveSelection(task)
+    if (!selection.provider || !selection.model) {
+      throw new Error('未选择模型：请在 DSH 设置中配置默认模型，或编辑任务选择模型后重试')
+    }
+    const llm = await import('@deepseek-ai/dsh-llm')
+    const createUserMessage = llm.createUserMessage
+    if (typeof createUserMessage !== 'function') throw new Error('当前 DSH 版本缺少 createUserMessage')
+    const agents = this.ctx.get('agents') ?? this.ctx.agents
+    if (!agents) throw new Error('当前 DSH 运行环境未启用 Agent 服务')
+    const presets = this.ctx.get?.('agentPresets')
+    const agentOptions = { provider: selection.provider, model: selection.model }
+    if (selection.reasoningEffort) agentOptions.reasoningEffort = selection.reasoningEffort
+    return {
+      createUserMessage,
+      agents,
+      presets,
+      agentOptions: Object.keys(agentOptions).length ? agentOptions : undefined,
+      setup: presets
+        ? async agentCtx => {
+            await presets.mount(agentCtx)
+          }
+        : undefined,
     }
   }
 
@@ -129,8 +208,9 @@ export class AuditRunner {
       return
     }
     // The parent turn can end while child audit sessions are still working.
-    // Keep the run alive until every child has ended.
-    if (entry.subagentAudit && this.hasPendingChildren(entry)) {
+    // Keep the run alive until every child has ended (prompt sub-agent mode and
+    // skill mode, whose Skill may delegate work).
+    if (entry.monitorChildren && this.hasPendingChildren(entry)) {
       entry.idleWaiting = true
       entry.progress.stage = '等待子 agent'
       entry.progress.note = this.pendingChildrenNote(entry)
@@ -144,11 +224,50 @@ export class AuditRunner {
     if (!entry.error && entry.subagentAudit && this.remainingTypes(entry).length) {
       if (this.nudgeNextBatch(runId, entry)) return
     }
-    if (!entry.error) {
-      this.finish(runId)
+    if (entry.error) {
+      this.scheduleRetry(runId, entry.error)
       return
     }
-    this.scheduleRetry(runId, entry.error)
+    // A finished conversation without the final summary means the audit was cut
+    // off; make one attempt to get the summary, otherwise mark it interrupted
+    // so the user can continue from the same session.
+    if (!this.isRunComplete(entry)) {
+      if (this.nudgeSummary(runId, entry)) return
+      this.finish(runId, { interrupted: true })
+      return
+    }
+    this.finish(runId)
+  }
+
+  /** The audit is complete only after the main conversation submitted a summary. */
+  isRunComplete(entry) {
+    if (!String(entry.summary ?? '').trim()) return false
+    if (entry.subagentAudit && this.remainingTypes(entry).length > 0) return false
+    return true
+  }
+
+  /** Ask the idle main conversation once to submit the missing summary. */
+  nudgeSummary(runId, entry) {
+    if ((entry.summaryNudges ?? 0) >= 1) return false
+    entry.summaryNudges = (entry.summaryNudges ?? 0) + 1
+    entry.progress.stage = '等待总结'
+    entry.progress.note = '主对话已结束但未提交审计总结，正在提醒提交'
+    this.persistProgress(runId)
+    try {
+      entry.handle.agent.followup(entry.createUserMessage({
+        content: [{
+          type: 'text',
+          text: '审计尚未完成收尾：请检查是否还有未审计的类型或未完成的 Skill 步骤；全部完成后必须调用 code_audit_submit_summary 提交本次审计总结，不要直接结束。',
+        }],
+        source: { kind: 'user' },
+      }))
+    } catch (error) {
+      entry.error = String(error?.message ?? error)
+      this.handleIdle(runId)
+      return true
+    }
+    this.watchIdle(runId)
+    return true
   }
 
   /** Type names that are neither finished nor marked as failed. */
@@ -171,15 +290,15 @@ export class AuditRunner {
       for (const name of remaining) {
         const type = entry.typeStates?.get(name)
         if (!type) continue
+        // Not final: a breakpoint restart should retry these types again.
         type.status = 'failed'
-        type.final = true
         type.note = '主对话未继续创建子 agent'
       }
-      entry.progress.stage = '审计失败'
+      entry.progress.stage = '意外中断'
       entry.progress.note = `主对话未继续创建子 agent：${remaining.join('、')}`
       this.syncTypes(entry)
       this.persistProgress(runId)
-      this.finish(runId)
+      this.finish(runId, { interrupted: true })
       return true
     }
     entry.nudges = (entry.nudges ?? 0) + 1
@@ -206,7 +325,7 @@ export class AuditRunner {
 
   /** True while any child audit session is still running. */
   hasPendingChildren(entry) {
-    if (!entry.subagentAudit) return false
+    if (!entry.monitorChildren) return false
     for (const child of entry.children?.values() ?? []) {
       if (child.status === 'running') return true
     }
@@ -290,6 +409,7 @@ export class AuditRunner {
     }
     // Only re-check when the parent was already idle; otherwise this would
     // finish a run whose parent is still working.
+    if (entry.idleWaiting) this.syncReportFile(entry.taskId)
     if (entry.idleWaiting && !this.hasPendingChildren(entry)) this.recheckIdle(runId)
   }
 
@@ -323,7 +443,7 @@ export class AuditRunner {
     }
     this.childRuns.set(childId, runId)
     this.recountSubagents(entry)
-    if (entry.subagentAudit) {
+    if (entry.monitorChildren) {
       entry.progress.stage = '子 agent 审计'
       entry.progress.note = `${this.countChildren(entry, 'running')} 个子 agent 正在审计`
     }
@@ -343,7 +463,7 @@ export class AuditRunner {
       child.failed = isSubagentFailure(info)
       entry.children.set(childId, child)
       this.recountSubagents(entry)
-      if (entry.subagentAudit) {
+      if (entry.monitorChildren) {
         entry.progress.note = child.failed
           ? '子 agent 失败结束，等待主对话处理'
           : `子 agent 完成，剩余 ${this.countChildren(entry, 'running')} 个`
@@ -392,7 +512,7 @@ export class AuditRunner {
       }
       this.childRuns.delete(childId)
     }
-    if (entry.subagentAudit) this.recountSubagents(entry)
+    if (entry.monitorChildren) this.recountSubagents(entry)
   }
 
   /** Clear every timer a run owns, used when pausing/cancelling/finishing. */
@@ -532,8 +652,9 @@ export class AuditRunner {
     if (!task.repo_path) throw new Error('审计任务缺少代码目录')
     if (this.isRunning(taskId)) throw new Error('该任务已有正在运行的审计')
     if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
-    // Starting again after a pause begins a brand new conversation.
+    // Starting again after a pause/interruption begins a brand new conversation.
     this.discardPaused(taskId)
+    this.discardInterrupted(taskId)
 
     const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
     const skill = auditMode === 'skill'
@@ -550,15 +671,10 @@ export class AuditRunner {
     }
     const auditUnits = auditMode === 'skill' ? 1 : selectedPrompts.length
     const unitNames = auditMode === 'skill' ? [skill.name] : selectedPrompts.map(prompt => prompt.name)
-    // Sub-agent audits are a prompt-mode capability only; a Skill decides on
-    // its own whether to delegate work.
+    // Sub-agent audits are a prompt-mode capability; a Skill may still delegate
+    // work on its own, which the runner monitors separately.
     const subagentAudit = auditMode === 'prompts' && Boolean(task.subagent_audit)
     const subagentConfig = this.subagentConfig()
-
-    const selection = this.resolveSelection(task)
-    if (!selection.provider || !selection.model) {
-      throw new Error('未选择模型：请在 DSH 设置中配置默认模型，或编辑任务选择模型后重试')
-    }
 
     const run = this.store.createRun(taskId, trigger)
     const sessionId = randomUUID()
@@ -576,55 +692,24 @@ export class AuditRunner {
 
     let handle
     try {
-      const llm = await import('@deepseek-ai/dsh-llm')
-      const createUserMessage = llm.createUserMessage
-      if (typeof createUserMessage !== 'function') throw new Error('当前 DSH 版本缺少 createUserMessage')
-      const agents = this.ctx.get('agents') ?? this.ctx.agents
-      if (!agents) throw new Error('当前 DSH 运行环境未启用 Agent 服务')
-
-      const presets = this.ctx.get?.('agentPresets')
-      const agentOptions = {
-        provider: selection.provider,
-        model: selection.model,
-      }
-      if (selection.reasoningEffort) agentOptions.reasoningEffort = selection.reasoningEffort
-
+      const { createUserMessage, agents, presets, agentOptions, setup } = await this.prepareAgentEnv(task)
       handle = await agents.create({
         sessionId,
         meta: { cwd: task.repo_path, ...(presets ? { agentPreset: presets.defaultId } : {}) },
-        agentOptions: Object.keys(agentOptions).length ? agentOptions : undefined,
-        setup: presets
-          ? async agentCtx => {
-              await presets.mount(agentCtx)
-            }
-          : undefined,
+        agentOptions,
+        setup,
       })
-      this.active.set(run.id, {
+      const entry = this.buildEntry({
         handle,
         taskId,
         sessionId,
-        assistantText: '',
-        summary: '',
-        cancelRequested: false,
-        pauseRequested: false,
-        retryTimer: null,
-        finishTimer: null,
-        nudges: 0,
-        retries: 0,
-        createUserMessage,
-        error: null,
-        progressTimer: null,
-        promptNames: unitNames,
-        donePrompts: [],
         auditMode,
         subagentAudit,
-        subagentConfig,
-        children: new Map(),
+        promptNames: unitNames,
+        createUserMessage,
         typeStates: subagentAudit
           ? new Map(unitNames.map(name => [name, { name, status: 'pending', final: false, note: '' }]))
           : null,
-        childPoll: null,
-        idleWaiting: false,
         progress: {
           percent: 5,
           stage: '初始化',
@@ -649,6 +734,7 @@ export class AuditRunner {
           updatedAt: nowIso(),
         },
       })
+      this.active.set(run.id, entry)
       this.sessionRuns.set(sessionId, run.id)
       this.persistProgress(run.id)
 
@@ -667,6 +753,9 @@ export class AuditRunner {
       })
       handle.agent.followup(message)
 
+      // Watch child sessions from the very beginning so a skill that delegates
+      // work is never finalized while its sub-agents are still alive.
+      if (entry.monitorChildren) this.startChildPoll(run.id)
       this.watchIdle(run.id)
     } catch (error) {
       // Drop any half-initialized entry so later runs are not blocked.
@@ -715,8 +804,8 @@ export class AuditRunner {
     const entry = this.active.get(runId)
     if (!entry) {
       this.finalizeOrphanRun(runId, {
-        status: 'paused',
-        note: '审计会话已失效，请点击「运行」重新开始',
+        status: 'interrupted',
+        note: '审计会话已失效，可尝试「继续」断点恢复或重新运行',
       })
       return
     }
@@ -741,10 +830,15 @@ export class AuditRunner {
     this.scheduleForceFinish(entry, runId, { paused: true }, 8000)
   }
 
-  /** Continue a paused run from where it stopped, reusing the same session. */
-  resume(runId) {
+  /** Continue a paused or interrupted run, reusing the original session. */
+  async resume(runId) {
     const entry = this.paused.get(runId)
-    if (!entry) throw new Error('该运行不在暂停状态')
+    if (entry) return this.resumePaused(runId, entry)
+    return this.resumeInterrupted(runId)
+  }
+
+  /** Continue a paused run that still has its live agent in memory. */
+  resumePaused(runId, entry) {
     if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
     this.paused.delete(runId)
     this.sessionRuns.set(entry.sessionId, runId)
@@ -755,6 +849,7 @@ export class AuditRunner {
     entry.retries = 0
     entry.idleWaiting = false
     entry.nudges = 0
+    entry.summaryNudges = 0
     entry.progress.retry = null
     entry.progress.stage = '继续审计'
     entry.progress.note = '已从暂停点继续'
@@ -774,9 +869,159 @@ export class AuditRunner {
       this.finish(runId, { error: String(error?.message ?? error) })
       throw error
     }
-    if (entry.subagentAudit && this.hasPendingChildren(entry)) this.startChildPoll(runId)
+    if (entry.monitorChildren && this.hasPendingChildren(entry)) this.startChildPoll(runId)
     this.watchIdle(runId)
     return this.store.getRun(runId)
+  }
+
+  /**
+   * Reload a persisted session and continue an unfinished audit in place.
+   * Supports interrupted runs and failed runs whose conversation still exists.
+   */
+  async resumeInterrupted(runId) {
+    const run = this.store.getRun(runId)
+    if (!run) throw new Error('运行记录不存在')
+    if (run.status !== 'interrupted' && run.status !== 'failed') {
+      throw new Error('只有意外中断或失败的运行支持断点继续')
+    }
+    if (!run.session_id) throw new Error('该运行没有可恢复的审计会话，请重新运行')
+    if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
+    const task = this.store.getTask(run.task_id)
+    if (!task) throw new Error('审计任务不存在')
+    if (this.isRunning(task.id)) throw new Error('该任务已有正在运行的审计，请先等待或取消')
+
+    const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
+    const skill = auditMode === 'skill' && task.skill_id ? this.store.getSkill(task.skill_id) : undefined
+    const selectedPrompts = auditMode === 'skill'
+      ? []
+      : task.prompt_ids.map(id => this.store.getPrompt(id)).filter(prompt => prompt && prompt.enabled)
+    if (auditMode === 'skill' ? !skill : selectedPrompts.length === 0) {
+      throw new Error('审计范围已变更（Skill 或提示词缺失），无法断点继续，请重新运行')
+    }
+    const unitNames = auditMode === 'skill' ? [skill.name] : selectedPrompts.map(prompt => prompt.name)
+    const subagentAudit = auditMode === 'prompts' && Boolean(task.subagent_audit)
+
+    const { createUserMessage, agents, agentOptions, setup } = await this.prepareAgentEnv(task)
+    let handle
+    // A finished run keeps its session alive for the sidebar, and that live
+    // agent still owns the session's write handle. Reuse it directly instead of
+    // opening the session a second time (which raises SessionAlreadyOwned).
+    const retainedIndex = this.retained.findIndex(item => item.sessionId === run.session_id)
+    if (retainedIndex >= 0) {
+      const [retained] = this.retained.splice(retainedIndex, 1)
+      handle = retained.handle
+    } else {
+      if (typeof agents.resume !== 'function') {
+        throw new Error('当前 DSH 版本不支持断点继续，请重新运行')
+      }
+      // A retained handle that was just evicted may still be closing; the
+      // write handle is released asynchronously, so retry that specific case.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          handle = await agents.resume({
+            resumeSessionId: run.session_id,
+            agentOptions,
+            setup,
+          })
+          break
+        } catch (error) {
+          const message = String(error?.message ?? error)
+          if (!message.includes('active write handle')) {
+            throw new Error(`原审计会话无法恢复：${message}`)
+          }
+          if (attempt === 2) {
+            throw new Error(
+              '原审计会话无法恢复：会话仍被另一个活跃窗口占用（例如正在 DSH 对话页打开），请先关闭该会话后重试',
+            )
+          }
+          await new Promise(resolve => setTimeout(resolve, 800))
+        }
+      }
+    }
+
+    const stored = run.progress ?? {}
+    const storedTypes = Array.isArray(stored.types) ? stored.types : []
+    const failedRun = run.status === 'failed'
+    const progress = {
+      ...stored,
+      stage: '继续审计',
+      note: failedRun
+        ? '已从失败点继续，正在原会话恢复审计'
+        : '已从意外中断点继续，正在原会话恢复审计',
+      retry: null,
+      updatedAt: nowIso(),
+    }
+    const entry = this.buildEntry({
+      handle,
+      taskId: run.task_id,
+      sessionId: run.session_id,
+      auditMode,
+      subagentAudit,
+      promptNames: unitNames.length ? unitNames : storedTypes.map(type => type?.name).filter(Boolean),
+      createUserMessage,
+      summary: stored.summarySubmitted ? (run.summary ?? '') : '',
+      typeStates: subagentAudit
+        ? new Map(storedTypes
+          .filter(type => type?.name)
+          .map(type => [type.name, {
+            name: type.name,
+            status: type.status === 'done' ? 'done' : type.status === 'failed' ? 'failed' : 'pending',
+            final: Boolean(type.final),
+            note: type.note ?? '',
+          }]))
+        : null,
+      progress,
+    })
+    this.active.set(runId, entry)
+    this.sessionRuns.set(run.session_id, runId)
+    this.store.updateRun(runId, { status: 'running', finished_at: null, error: null, progress })
+    this.store.updateTask(task.id, { status: 'running' })
+
+    const remaining = entry.subagentAudit ? this.remainingTypes(entry) : []
+    const reason = failedRun && run.error
+      ? `上一次审计因错误停止（${clip(run.error, 160)}）。`
+      : '上一次审计因意外中断而停止。'
+    const resumeText = `继续。${reason}请先核对已经完成的部分，再从断点继续，不要重复已完成的工作。${
+      remaining.length ? `以下类型尚未完成，请为它们重新创建子 agent：${remaining.join('、')}。` : ''
+    }全部完成后必须调用 code_audit_submit_summary 提交本次审计总结。`
+    try {
+      handle.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: resumeText }],
+        source: { kind: 'user' },
+      }))
+    } catch (error) {
+      this.finish(runId, { error: String(error?.message ?? error) })
+      throw error
+    }
+    if (entry.monitorChildren) this.startChildPoll(runId)
+    this.watchIdle(runId)
+    return this.store.getRun(runId)
+  }
+
+  /** Newest resumable run of a task (interrupted or failed with a session). */
+  resumableRun(taskId) {
+    return this.store.listRuns(taskId, 200).find(run =>
+      (run.status === 'interrupted' || run.status === 'failed') && run.session_id,
+    )
+  }
+
+  /** Invalidate interrupted records when a task is started from scratch. */
+  discardInterrupted(taskId) {
+    for (const run of this.store.listRuns(taskId, 200)) {
+      if (run.status !== 'interrupted') continue
+      this.store.updateRun(run.id, {
+        status: 'cancelled',
+        finished_at: nowIso(),
+        error: '已重新开始，原意外中断运行已作废',
+        progress: {
+          ...(run.progress ?? {}),
+          stage: '已取消',
+          note: '已重新开始，原意外中断运行已作废',
+          retry: null,
+          updatedAt: nowIso(),
+        },
+      })
+    }
   }
 
   /** Drop a paused run so a fresh start can create a new conversation. */
@@ -911,7 +1156,11 @@ export class AuditRunner {
     const entry = this.active.get(runId)
     if (!entry) return
     try {
-      this.store.updateRun(runId, { progress: { ...entry.progress } })
+      // Keep the persisted findings count in sync while the audit is still
+      // waiting for sub-agents or before it finalizes.
+      const findings = this.store.countFindingsForRun(runId)
+      entry.progress.findings = findings
+      this.store.updateRun(runId, { progress: { ...entry.progress }, findings_count: findings })
     } catch {
       // ignore
     }
@@ -1095,12 +1344,31 @@ export class AuditRunner {
       entry.progress.stage = '汇总'
       entry.progress.percent = Math.max(entry.progress.percent ?? 0, 95)
       entry.progress.note = '已提交审计总结，等待会话结束'
+      // Distinguish a formal summary from the assistant text that finish()
+      // stores for display, so breakpoint resume does not treat a partial
+      // answer as a completed audit.
+      entry.progress.summarySubmitted = true
       this.persistProgress(context.runId)
     }
     this.store.updateRun(context.runId, { summary: clip(summary, 4000) })
   }
 
-  finish(runId, { error, cancelled = false, paused = false } = {}) {
+  /** Write the current markdown report snapshot into the data directory. */
+  syncReportFile(taskId) {
+    if (!taskId) return
+    try {
+      const task = this.store.getTask(taskId)
+      if (!task) return
+      const report = buildTaskReport(this.store, taskId, 'markdown', {
+        type: task.audit_mode === 'skill' ? 'skill' : 'standard',
+      })
+      writeFileSync(join(this.reportsDir, report.filename), report.content)
+    } catch {
+      // Report archival is best-effort; the console can still export on demand.
+    }
+  }
+
+  finish(runId, { error, cancelled = false, paused = false, interrupted = false } = {}) {
     const entry = this.active.get(runId)
     if (!entry) return
     this.active.delete(runId)
@@ -1120,7 +1388,9 @@ export class AuditRunner {
         ? 'cancelled'
         : failure
           ? 'failed'
-          : 'completed'
+          : interrupted
+            ? 'interrupted'
+            : 'completed'
     const progress = {
       ...entry.progress,
       retry: null,
@@ -1133,11 +1403,15 @@ export class AuditRunner {
           ? '失败'
           : status === 'cancelled'
             ? '已取消'
-            : '完成',
+            : status === 'interrupted'
+              ? '意外中断'
+              : '完成',
       note: clip(
         status === 'paused'
           ? '已暂停，点击「继续」可从中断点继续审计'
-          : failure || (status === 'cancelled' ? '运行已取消' : '审计完成'),
+          : status === 'interrupted'
+            ? '主对话已结束但审计未完成，可在原会话断点继续'
+            : failure || (status === 'cancelled' ? '运行已取消' : '审计完成'),
         300,
       ),
       updatedAt: nowIso(),
@@ -1173,11 +1447,18 @@ export class AuditRunner {
         this.store.updateTask(task.id, { status: 'paused' })
       } else if (task.schedule_type !== 'manual' && task.enabled) {
         const next = rescheduleAfterRun(task)
-        this.store.updateTask(task.id, { ...next, status: next.next_run_at ? 'scheduled' : status })
+        this.store.updateTask(task.id, {
+          ...next,
+          status: status === 'interrupted' ? 'interrupted' : next.next_run_at ? 'scheduled' : status,
+        })
       } else {
         this.store.updateTask(task.id, { status, next_run_at: null })
       }
     }
+
+    // Keep the exported report in sync with the findings recorded up to the
+    // last moment, including interrupted runs.
+    this.syncReportFile(run.task_id)
 
     try {
       appendFileSync(
@@ -1192,8 +1473,19 @@ export class AuditRunner {
       // ignore
     }
 
+    if (paused) return
+    if (interrupted) {
+      // Release the live agent so the persisted session can be loaded again by
+      // agents.resume() when the user continues from the breakpoint.
+      try {
+        entry.handle.dispose()
+      } catch {
+        // ignore
+      }
+      return
+    }
     // Keep the conversation in the sidebar instead of disposing the session.
-    if (!paused) this.retainSession(entry, task, run)
+    this.retainSession(entry, task, run)
   }
 
   /**
@@ -1208,7 +1500,13 @@ export class AuditRunner {
     if (this.active.has(runId) || this.paused.has(runId)) return false
     const progress = {
       ...(run.progress ?? {}),
-      stage: status === 'paused' ? '已暂停' : status === 'failed' ? '失败' : '已取消',
+      stage: status === 'paused'
+        ? '已暂停'
+        : status === 'failed'
+          ? '失败'
+          : status === 'interrupted'
+            ? '意外中断'
+            : '已取消',
       note,
       retry: null,
       updatedAt: nowIso(),
@@ -1217,7 +1515,7 @@ export class AuditRunner {
     this.store.updateRun(runId, {
       status,
       finished_at: status === 'paused' ? null : nowIso(),
-      error: status === 'failed' ? note : null,
+      error: status === 'failed' || status === 'interrupted' ? note : null,
       progress,
     })
     const task = this.store.getTask(run.task_id)
@@ -1226,7 +1524,10 @@ export class AuditRunner {
         this.store.updateTask(task.id, { status: 'paused' })
       } else if (task.schedule_type !== 'manual' && task.enabled) {
         const next = rescheduleAfterRun(task)
-        this.store.updateTask(task.id, { ...next, status: next.next_run_at ? 'scheduled' : status })
+        this.store.updateTask(task.id, {
+          ...next,
+          status: status === 'interrupted' ? 'interrupted' : next.next_run_at ? 'scheduled' : status,
+        })
       } else {
         this.store.updateTask(task.id, { status, next_run_at: null })
       }
@@ -1234,7 +1535,7 @@ export class AuditRunner {
     return true
   }
 
-  /** Mark running records left over from a previous process as failed. */
+  /** Mark running records left over from a previous process as interrupted. */
   reconcileOrphanedRuns() {
     let runs = []
     try {
@@ -1246,8 +1547,8 @@ export class AuditRunner {
     for (const run of runs) {
       if (this.active.has(run.id) || this.paused.has(run.id)) continue
       if (this.finalizeOrphanRun(run.id, {
-        status: 'failed',
-        note: '插件重启导致审计中断，请重新运行',
+        status: 'interrupted',
+        note: '检测到审计意外中断，可点击「继续」在原会话断点恢复',
       })) count += 1
     }
     return count
@@ -1317,9 +1618,16 @@ export class AuditRunner {
         // ignore
       }
       this.store.updateRun(runId, {
-        status: 'cancelled',
+        status: 'interrupted',
         finished_at: nowIso(),
-        error: '插件已卸载，审计运行已终止',
+        error: '插件已卸载，审计意外中断；可点击「继续」在原会话断点恢复',
+        progress: {
+          ...entry.progress,
+          stage: '意外中断',
+          note: '插件已卸载，审计意外中断，可断点继续',
+          retry: null,
+          updatedAt: nowIso(),
+        },
       })
     }
     this.active.clear()
@@ -1332,9 +1640,16 @@ export class AuditRunner {
         // ignore
       }
       this.store.updateRun(runId, {
-        status: 'cancelled',
+        status: 'interrupted',
         finished_at: nowIso(),
-        error: '插件已卸载，暂停的审计已终止',
+        error: '插件已卸载，暂停的审计已意外中断；可点击「继续」在原会话断点恢复',
+        progress: {
+          ...entry.progress,
+          stage: '意外中断',
+          note: '插件已卸载，暂停的审计已意外中断，可断点继续',
+          retry: null,
+          updatedAt: nowIso(),
+        },
       })
     }
     this.paused.clear()
@@ -1432,7 +1747,8 @@ export function buildAuditPrompt(task, prompts, options = {}) {
 - 同一类型两次子 agent 均失败时，调用 \`code_audit_report_progress\` 上报该类型 status 为 failed，note 用一句话说明失败原因；该类型在审计报告中会被标记为「审计失败」，不要再次重试。
 - 若主对话自身失败后被重启，请重新为所有未完成类型创建子 agent；已上报「审计失败」的类型不再重试。
 - 全部类型结束后调用 \`code_audit_submit_summary\`，并在总结中列出审计失败的类型。`
-    : `# 进度上报（必须遵守）
+    : `# 审计方式（必须遵守）
+- 本次未开启多子 agent 审计：全部类型由你（主对话）独立完成，禁止创建任何子 agent，禁止使用 \`dsh-tool-subagent\` 或后台 / continuable 会话。
 - 按上面的顺序逐个类型审计，不要跳过。
 - 开始审计某个类型前，调用工具 \`code_audit_report_progress\`，参数 prompt_name 为该类型名称，status 为 started。
 - 完成该类型（无论是否发现问题）后再次调用，status 为 done，note 用一句话说明结果，例如"已检查 12 个文件，未发现符合条件的问题"。

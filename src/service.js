@@ -124,6 +124,7 @@ export function buildState(store, { dataDir, maxConcurrentRuns } = {}) {
       scheduled: tasks.filter(task => task.next_run_at && task.enabled).length,
       running: tasks.filter(task => task.status === 'running').length,
       paused: tasks.filter(task => task.status === 'paused').length,
+      interrupted: tasks.filter(task => task.status === 'interrupted').length,
       findings: findings.length,
       openFindings: findings.filter(finding => finding.status === 'open').length,
       verifiedFindings: findings.filter(finding => finding.status === 'verified').length,

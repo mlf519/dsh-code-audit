@@ -22,6 +22,8 @@ const TASK_STATUS_LABELS = {
   draft: '草稿',
   scheduled: '已排期',
   running: '运行中',
+  paused: '已暂停',
+  interrupted: '意外中断',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -29,6 +31,8 @@ const TASK_STATUS_LABELS = {
 
 const RUN_STATUS_LABELS = {
   running: '运行中',
+  paused: '已暂停',
+  interrupted: '意外中断',
   completed: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -96,7 +100,7 @@ function buildCoverage(store, task, findings, latestRun) {
     ? 'running'
     : task.status === 'completed'
       ? 'completed'
-      : task.status === 'failed' || task.status === 'cancelled'
+      : task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted'
         ? 'partial'
         : 'pending'
   if (task.audit_mode === 'skill') {

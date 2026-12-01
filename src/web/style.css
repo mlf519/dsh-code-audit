@@ -114,6 +114,8 @@ tbody tr:hover { background: var(--row-hover); }
 .nowrap { white-space: nowrap; }
 .empty { padding: 56px 20px; text-align: center; color: var(--muted); }
 .empty strong { display: block; color: var(--ink); margin-bottom: 6px; }
+.pager { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 12px 18px; border-top: 1px solid var(--line); }
+.pager .path { color: var(--muted); font-size: 12.5px; }
 
 .badge { display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
 .badge.critical { background: #fee4e2; color: #b42318; }
@@ -131,6 +133,8 @@ tbody tr:hover { background: var(--row-hover); }
 .badge.completed { background: #e3f7ec; color: #087443; }
 .badge.failed { background: #fee4e2; color: #b42318; }
 .badge.cancelled { background: #f3f4f6; color: #667085; }
+.badge.paused { background: #fef0c7; color: #93370d; }
+.badge.interrupted { background: #fee4e2; color: #b42318; }
 .badge.manual { background: #f3f4f6; color: #475467; }
 .badge.once, .badge.cron, .badge.interval { background: #eef4ff; color: #175cd3; }
 
@@ -354,6 +358,8 @@ tbody tr:hover { background: var(--row-hover); }
   .badge.completed { background: #123a2c; color: #6ee7b7; }
   .badge.failed { background: #4a1d1b; color: #fda29b; }
   .badge.cancelled { background: #262c34; color: #aab4c0; }
+  .badge.paused { background: #3f2d10; color: #fdb022; }
+  .badge.interrupted { background: #4a1d1b; color: #fda29b; }
   .badge.manual { background: #2a313b; color: #cbd5e1; }
   .badge.once, .badge.cron, .badge.interval { background: #1d2f56; color: #a4c1ff; }
   .badge.skill { background: #1d2f56; color: #a4c1ff; }

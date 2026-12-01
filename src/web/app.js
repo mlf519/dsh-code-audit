@@ -1,18 +1,22 @@
 const API = '/dsh-code-audit/api'
 
 const LABELS = {
-  taskStatus: { draft: '草稿', scheduled: '已排期', running: '运行中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消' },
+  taskStatus: { draft: '草稿', scheduled: '已排期', running: '运行中', paused: '已暂停', interrupted: '意外中断', completed: '已完成', failed: '失败', cancelled: '已取消' },
   findingStatus: { open: '待确认', verified: '已确认', ignored: '已忽略', false_positive: '误报', fixed: '已修复' },
   severity: { critical: '严重', high: '高危', medium: '中危', low: '低危', info: '提示' },
   trigger: { manual: '手动', schedule: '定时', tool: 'Agent 工具' },
   schedule: { manual: '手动触发', once: '定时一次', cron: 'Cron 周期', interval: '固定间隔' },
-  runStatus: { running: '运行中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消' },
+  runStatus: { running: '运行中', paused: '已暂停', interrupted: '意外中断', completed: '已完成', failed: '失败', cancelled: '已取消' },
 }
+
+const PAGE_SIZE = 10
 
 const state = {
   data: null,
   tab: 'tasks',
   filters: { task: '', status: '', severity: '', q: '' },
+  pages: { tasks: 1, findings: 1, runs: 1, sessions: 1 },
+  search: { tasks: '', findings: '', runs: '', sessions: '' },
   modalOpen: false,
   lastRender: 0,
   models: null,
@@ -31,6 +35,33 @@ function esc(value) {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;')
+}
+
+/** Case-insensitive keyword match across a list of fields. */
+function matchesSearch(item, query, fields) {
+  const keyword = String(query ?? '').trim().toLowerCase()
+  if (!keyword) return true
+  return fields.some(field => String(item?.[field] ?? '').toLowerCase().includes(keyword))
+}
+
+/** Slice one page (10 rows) out of a list and clamp the stored page number. */
+function pageOf(items, key) {
+  const total = items.length
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const page = Math.min(Math.max(1, Number(state.pages[key]) || 1), pages)
+  state.pages[key] = page
+  const start = (page - 1) * PAGE_SIZE
+  return { items: items.slice(start, start + PAGE_SIZE), page, pages, total, start }
+}
+
+/** Pager controls shared by every tab. */
+function pagerHtml(key, { page, pages, total }) {
+  if (total <= PAGE_SIZE) return `<div class="pager"><span class="path">共 ${total} 条</span></div>`
+  return `<div class="pager">
+    <button class="btn small" data-action="page" data-tab="${key}" data-page="${page - 1}" ${page <= 1 ? 'disabled' : ''}>上一页</button>
+    <span class="path">第 ${page} / ${pages} 页 · 共 ${total} 条</span>
+    <button class="btn small" data-action="page" data-tab="${key}" data-page="${page + 1}" ${page >= pages ? 'disabled' : ''}>下一页</button>
+  </div>`
 }
 
 function fmtDate(value) {
@@ -332,9 +363,13 @@ function renderAll() {
 
 function renderStats() {
   const stats = state.data.stats
+  const stateHint = [
+    stats.paused ? `${stats.paused} 个已暂停` : '',
+    stats.interrupted ? `${stats.interrupted} 个意外中断` : '',
+  ].filter(Boolean).join(' · ')
   const cards = [
     { label: '审计任务', value: stats.tasks, hint: `${stats.scheduled} 个已排期` },
-    { label: '运行中', value: stats.running, hint: stats.paused ? `${stats.paused} 个已暂停` : '并发审计会话' },
+    { label: '运行中', value: stats.running, hint: stateHint || '并发审计会话' },
     { label: '待确认漏洞', value: stats.openFindings, hint: '需要人工复核' },
     { label: '已确认漏洞', value: stats.verifiedFindings, hint: '验证通过的风险' },
     { label: '已忽略/误报', value: stats.ignoredFindings, hint: '不再跟踪' },
@@ -371,10 +406,18 @@ function renderPanel() {
 }
 
 function renderTasks() {
-  const tasks = state.data.tasks
-  const rows = tasks.map(task => {
+  const query = state.search.tasks
+  const tasks = state.data.tasks.filter(task =>
+    matchesSearch(task, query, ['name', 'repo_path', 'description', 'status', 'skill_name']),
+  )
+  const page = pageOf(tasks, 'tasks')
+  const rows = page.items.map(task => {
     const running = task.status === 'running'
     const paused = task.status === 'paused'
+    const interrupted = task.status === 'interrupted'
+    // 失败的任务只要原会话还在，也支持断点继续。
+    const resumable = paused || interrupted
+      || (task.status === 'failed' && Boolean(task.latest_run?.session_id))
     const promptNames = task.prompt_names.length
       ? task.prompt_names.map(name => `<span class="badge info">${esc(name)}</span>`).join(' ')
       : '<span class="path">未选择提示词</span>'
@@ -397,7 +440,7 @@ function renderTasks() {
       <td class="nowrap"><div class="btn-group">
         ${running
           ? `<button class="btn small" data-action="pause-task" data-id="${task.id}">暂停</button><button class="btn small danger" data-action="cancel-task" data-id="${task.id}">取消</button>`
-          : paused
+          : resumable
             ? `<button class="btn small primary" data-action="resume-task" data-id="${task.id}">继续</button><button class="btn small" data-action="run-task" data-id="${task.id}">重新开始</button>`
             : `<button class="btn small primary" data-action="run-task" data-id="${task.id}">运行</button>`}
         <button class="btn small" data-action="edit-task" data-id="${task.id}">编辑</button>
@@ -416,9 +459,15 @@ function renderTasks() {
         <button class="btn primary" data-action="new-task">新建任务</button>
       </div>
     </div>
-    ${tasks.length === 0
-      ? `<div class="empty"><strong>还没有审计任务</strong>新建任务，选择代码目录与审计范围后即可开始审计。<br><br><button class="btn primary" data-action="new-task">新建任务</button></div>`
-      : `<div class="table-wrap"><table><thead><tr><th>任务</th><th>审计范围</th><th>调度</th><th>状态</th><th>进度</th><th>漏洞</th><th>最近运行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`}`
+    <div class="filters">
+      <input type="search" data-search="tasks" placeholder="搜索任务名称、目录、状态…" value="${esc(query)}">
+      <span class="path">共 ${page.total} 条</span>
+    </div>
+    ${page.total === 0
+      ? (state.data.tasks.length === 0
+          ? '<div class="empty"><strong>还没有审计任务</strong>新建任务，选择代码目录与审计范围后即可开始审计。<br><br><button class="btn primary" data-action="new-task">新建任务</button></div>'
+          : '<div class="empty"><strong>没有匹配的任务</strong>换个关键词再试。</div>')
+      : `<div class="table-wrap"><table><thead><tr><th>任务</th><th>审计范围</th><th>调度</th><th>状态</th><th>进度</th><th>漏洞</th><th>最近运行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('tasks', page)}`}`
 }
 
 function renderFindings() {
@@ -435,7 +484,8 @@ function renderFindings() {
     )
   }
 
-  const rows = findings.map(finding => `<tr>
+  const page = pageOf(findings, 'findings')
+  const rows = page.items.map(finding => `<tr>
     <td>${badge(finding.severity, LABELS.severity[finding.severity] ?? finding.severity)}</td>
     <td class="title-cell">${esc(finding.title)}<small>${esc(finding.task_name)} · ${esc(finding.category || '未分类')}${finding.skill_name ? ` · Skill：${esc(finding.skill_name)}` : finding.prompt_name ? ` · ${esc(finding.prompt_name)}` : ''}</small></td>
     <td class="mono">${esc(finding.file_path || '—')}${finding.line_start ? `:${finding.line_start}${finding.line_end && finding.line_end !== finding.line_start ? `-${finding.line_end}` : ''}` : ''}</td>
@@ -461,11 +511,11 @@ function renderFindings() {
       <select data-filter="status"><option value="">全部状态</option>${statusOptions}</select>
       <select data-filter="severity"><option value="">全部级别</option>${severityOptions}</select>
       <input type="search" data-filter="q" placeholder="搜索标题、文件、分类…" value="${esc(filters.q)}">
-      <span class="path">共 ${findings.length} 条</span>
+      <span class="path">共 ${page.total} 条</span>
     </div>
-    ${findings.length === 0
+    ${page.total === 0
       ? `<div class="empty"><strong>没有匹配的漏洞</strong>运行审计任务后，Agent 上报的漏洞会出现在这里。</div>`
-      : `<div class="table-wrap"><table><thead><tr><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`}`
+      : `<div class="table-wrap"><table><thead><tr><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('findings', page)}`}`
 }
 
 function renderPrompts() {
@@ -532,7 +582,12 @@ function renderSkills() {
 }
 
 function renderRuns() {
-  const rows = state.data.runs.map(run => `<tr>
+  const query = state.search.runs
+  const runs = state.data.runs.filter(run =>
+    matchesSearch(run, query, ['id', 'task_name', 'status', 'trigger', 'summary', 'error']),
+  )
+  const page = pageOf(runs, 'runs')
+  const rows = page.items.map(run => `<tr>
     <td class="mono">${esc(run.id)}<small class="path">${esc(run.task_name)}</small></td>
     <td>${badge(run.status, LABELS.runStatus[run.status] ?? run.status)}</td>
     <td>${progressHtml(run)}</td>
@@ -547,7 +602,9 @@ function renderRuns() {
         ? `<button class="btn small" data-action="pause-run" data-id="${run.id}">暂停</button><button class="btn small danger" data-action="cancel-run" data-id="${run.id}">取消</button>`
         : run.status === 'paused'
           ? `<button class="btn small primary" data-action="resume-run" data-id="${run.id}">继续</button><button class="btn small danger" data-action="cancel-run" data-id="${run.id}">取消</button>`
-          : `<button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`}
+          : run.status === 'interrupted' || (run.status === 'failed' && run.session_id)
+            ? `<button class="btn small primary" data-action="resume-run" data-id="${run.id}">断点继续</button><button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`
+            : `<button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`}
     </div></td>
   </tr>`).join('')
 
@@ -555,9 +612,15 @@ function renderRuns() {
     <div class="panel-head">
       <div><h2>运行记录</h2><div class="sub">每次审计都会创建独立会话，并记录原生 trajectory JSONL 运行轨迹。</div></div>
     </div>
-    ${state.data.runs.length === 0
-      ? '<div class="empty"><strong>暂无运行记录</strong>启动任务后这里会显示每次审计的状态、耗时与发现数量。</div>'
-      : `<div class="table-wrap"><table><thead><tr><th>运行</th><th>状态</th><th>进度</th><th>触发</th><th>开始</th><th>结束</th><th>漏洞</th><th>结论</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`}`
+    <div class="filters">
+      <input type="search" data-search="runs" placeholder="搜索运行、任务、状态、结论…" value="${esc(query)}">
+      <span class="path">共 ${page.total} 条</span>
+    </div>
+    ${page.total === 0
+      ? (state.data.runs.length === 0
+          ? '<div class="empty"><strong>暂无运行记录</strong>启动任务后这里会显示每次审计的状态、耗时与发现数量。</div>'
+          : '<div class="empty"><strong>没有匹配的运行记录</strong>换个关键词再试。</div>')
+      : `<div class="table-wrap"><table><thead><tr><th>运行</th><th>状态</th><th>进度</th><th>触发</th><th>开始</th><th>结束</th><th>漏洞</th><th>结论</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('runs', page)}`}`
 }
 
 /** Populate the tab badge without switching or re-rendering the panel. */
@@ -593,9 +656,13 @@ async function loadSessions(view = state.sessionView) {
 
 function renderSessions() {
   const archived = state.sessionView === 'archived'
-  const sessions = state.sessions
+  const query = state.search.sessions
+  const sessions = state.sessions.filter(session =>
+    matchesSearch(session, query, ['title', 'id', 'cwd']),
+  )
+  const page = pageOf(sessions, 'sessions')
   const selected = state.selectedSessions
-  const rows = sessions.map(session => {
+  const rows = page.items.map(session => {
     const tags = []
     const locked = session.live || session.paused
     if (session.live) tags.push(badge('verified', '运行中'))
@@ -630,6 +697,10 @@ function renderSessions() {
         <button class="btn small" data-action="sessions-refresh">刷新</button>
       </div>
     </div>
+    <div class="filters">
+      <input type="search" data-search="sessions" placeholder="搜索会话标题、ID、工作目录…" value="${esc(query)}">
+      <span class="path">共 ${page.total} 条</span>
+    </div>
     <div class="sessions-bar">
       <label class="checkbox-line"><input type="checkbox" data-action="sessions-select-all" ${allChecked ? 'checked' : ''}> 全选</label>
       <span class="path">已选 ${selectedCount} / ${sessions.length}</span>
@@ -639,9 +710,9 @@ function renderSessions() {
           : '<button class="btn small" data-action="sessions-archive" data-batch="1">批量归档</button><button class="btn small danger" data-action="sessions-delete" data-batch="1">批量删除</button>'}
       </div>
     </div>
-    ${sessions.length === 0
-      ? `<div class="empty"><strong>${archived ? '暂无归档会话' : '暂无会话'}</strong>${archived ? '归档后的会话会出现在这里，可随时恢复。' : 'DSH 产生的会话会自动显示在这里。'}</div>`
-      : `<div class="table-wrap"><table><thead><tr><th class="check-col"></th><th>会话</th><th>工作目录</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`}`
+    ${page.total === 0
+      ? `<div class="empty"><strong>${archived ? '暂无归档会话' : '暂无会话'}</strong>${query ? '没有匹配的会话，换个关键词再试。' : archived ? '归档后的会话会出现在这里，可随时恢复。' : 'DSH 产生的会话会自动显示在这里。'}</div>`
+      : `<div class="table-wrap"><table><thead><tr><th class="check-col"></th><th>会话</th><th>工作目录</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('sessions', page)}`}`
 }
 
 function renderSettings() {
@@ -682,23 +753,34 @@ function renderSettings() {
 }
 
 function bindPanelExtras() {
-  if (state.tab === 'findings') {
-    panel().querySelectorAll('[data-filter]').forEach(node => {
-      node.addEventListener(node.tagName === 'SELECT' ? 'change' : 'input', event => {
-        state.filters[event.target.dataset.filter] = event.target.value
-        if (event.target.dataset.filter === 'q') state.keepFocus = 'q'
-        renderPanel()
-      })
+  panel().querySelectorAll('[data-filter]').forEach(node => {
+    node.addEventListener(node.tagName === 'SELECT' ? 'change' : 'input', event => {
+      const key = event.target.dataset.filter
+      state.filters[key] = event.target.value
+      state.pages.findings = 1
+      if (key === 'q') state.keepFocus = 'filter:q'
+      renderPanel()
     })
-    if (state.keepFocus === 'q') {
-      const input = panel().querySelector('[data-filter="q"]')
-      if (input) {
-        const position = input.value.length
-        input.focus()
-        input.setSelectionRange(position, position)
-      }
-      state.keepFocus = ''
+  })
+  panel().querySelectorAll('[data-search]').forEach(node => {
+    node.addEventListener('input', event => {
+      const key = event.target.dataset.search
+      state.search[key] = event.target.value
+      state.pages[key] = 1
+      state.keepFocus = `search:${key}`
+      renderPanel()
+    })
+  })
+  if (state.keepFocus) {
+    const [kind, key] = state.keepFocus.split(':')
+    const selector = kind === 'search' ? `[data-search="${key}"]` : `[data-filter="${key}"]`
+    const input = panel().querySelector(selector)
+    if (input) {
+      const position = input.value.length
+      input.focus()
+      input.setSelectionRange?.(position, position)
     }
+    state.keepFocus = ''
   }
   if (state.tab === 'settings') {
     const form = document.getElementById('settings-form')
@@ -1341,6 +1423,11 @@ async function handleAction(action, target) {
   const skill = state.data.skills.find(item => item.id === id)
 
   if (action === 'new-task') return openTaskModal(null)
+  if (action === 'page') {
+    state.pages[target.dataset.tab] = Number(target.dataset.page) || 1
+    renderPanel()
+    return
+  }
   if (action === 'edit-task' && task) return openTaskModal(task)
   if (action === 'report-task' && task) return openReportModal(task)
   if (action === 'new-prompt') return openPromptModal(null)
@@ -1375,8 +1462,11 @@ async function handleAction(action, target) {
   if (action === 'sessions-select-all') {
     state.selectedSessions.clear()
     if (target.checked) {
+      const query = state.search.sessions
       for (const session of state.sessions) {
-        if (!session.live && !session.paused) state.selectedSessions.add(session.id)
+        if (session.live || session.paused) continue
+        if (!matchesSearch(session, query, ['title', 'id', 'cwd'])) continue
+        state.selectedSessions.add(session.id)
       }
     }
     renderPanel()
@@ -1435,7 +1525,7 @@ async function handleAction(action, target) {
   if (action === 'resume-task' && task) {
     try {
       await api(`/tasks/${task.id}/resume`, { method: 'POST' })
-      toast('已从暂停点继续审计')
+      toast('已继续审计（原会话断点恢复）')
       await load({ silent: true })
     } catch (error) {
       toast(error.message, true)
@@ -1544,7 +1634,7 @@ async function handleAction(action, target) {
   if (action === 'resume-run') {
     try {
       await api(`/runs/${id}/resume`, { method: 'POST' })
-      toast('已从暂停点继续运行')
+      toast('已继续审计（原会话断点恢复）')
       await load({ silent: true })
     } catch (error) {
       toast(error.message, true)

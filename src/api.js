@@ -224,8 +224,14 @@ async function handleTasks(req, res, url, segments, context) {
   }
   if (method === 'POST' && action === 'resume') {
     const paused = runner.pausedRun(id)
-    if (!paused) throw httpError(400, '暂停的审计会话已失效，请点击「运行」重新开始')
-    const run = runner.resume(paused.runId)
+    if (paused) {
+      const run = await runner.resume(paused.runId)
+      sendJson(res, 200, { run })
+      return
+    }
+    const resumable = runner.resumableRun(id)
+    if (!resumable) throw httpError(400, '该任务没有可继续的暂停、意外中断或失败会话，请点击「运行」重新开始')
+    const run = await runner.resume(resumable.id)
     sendJson(res, 200, { run })
     return
   }
@@ -620,7 +626,7 @@ async function handleRuns(req, res, segments, context) {
     return
   }
   if (method === 'POST' && action === 'resume') {
-    const run = runner.resume(id)
+    const run = await runner.resume(id)
     sendJson(res, 200, { run })
     return
   }
