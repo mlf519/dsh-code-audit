@@ -45,7 +45,7 @@ body {
 a { color: var(--brand); text-decoration: none; }
 a:hover { text-decoration: underline; }
 
-.app { max-width: 1320px; margin: 0 auto; padding: 24px 28px 48px; }
+.app { width: 100%; margin: 0 auto; padding: 24px 28px 48px; }
 
 .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 6px 0 20px; }
 .brand { display: flex; align-items: center; gap: 14px; }
@@ -89,7 +89,7 @@ a:hover { text-decoration: underline; }
 .btn {
   appearance: none; border: 1px solid var(--line-strong); background: var(--btn-bg); color: var(--ink);
   padding: 7px 13px; border-radius: 8px; font-size: 13px; cursor: pointer; line-height: 1.2;
-  transition: background .15s, border-color .15s, color .15s;
+  transition: background .15s, border-color .15s, color .15s; white-space: nowrap;
 }
 .btn:hover { background: var(--btn-hover); }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
@@ -107,6 +107,27 @@ th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--li
 th { color: var(--muted); font-weight: 600; font-size: 12.5px; background: var(--th-bg); white-space: nowrap; }
 tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: var(--row-hover); }
+
+/* Fixed layout keeps every column inside the panel; column widths are
+   percentages, so the table scales with the window. */
+table.resizable { table-layout: fixed; }
+table.resizable th { position: relative; overflow: visible; }
+table.resizable th, table.resizable td { overflow-wrap: anywhere; }
+table.resizable td { overflow: hidden; }
+table.resizable td.nowrap { white-space: normal; }
+table.resizable .title-cell { max-width: none; }
+table.resizable .progress { min-width: 0; max-width: none; }
+table.resizable .btn-group { flex-wrap: nowrap; justify-content: flex-end; }
+.col-resizer {
+  position: absolute; top: 0; right: -3px; width: 7px; height: 100%;
+  cursor: col-resize; z-index: 3; touch-action: none;
+}
+.col-resizer::after {
+  content: ""; position: absolute; top: 24%; bottom: 24%; left: 3px; width: 1px;
+  background: var(--line-strong); opacity: .7;
+}
+.col-resizer:hover::after { opacity: 1; background: var(--brand); width: 2px; left: 2px; }
+body.col-resizing { cursor: col-resize; user-select: none; }
 .title-cell { font-weight: 600; max-width: 320px; }
 .title-cell small { display: block; color: var(--muted); font-weight: 400; margin-top: 2px; }
 .mono { font-family: "JetBrains Mono", Consolas, "Courier New", monospace; font-size: 12.5px; }

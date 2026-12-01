@@ -467,7 +467,7 @@ function renderTasks() {
       ? (state.data.tasks.length === 0
           ? '<div class="empty"><strong>还没有审计任务</strong>新建任务，选择代码目录与审计范围后即可开始审计。<br><br><button class="btn primary" data-action="new-task">新建任务</button></div>'
           : '<div class="empty"><strong>没有匹配的任务</strong>换个关键词再试。</div>')
-      : `<div class="table-wrap"><table><thead><tr><th>任务</th><th>审计范围</th><th>调度</th><th>状态</th><th>进度</th><th>漏洞</th><th>最近运行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('tasks', page)}`}`
+      : `<div class="table-wrap"><table class="resizable" data-table="tasks"><thead><tr><th>任务</th><th>审计范围</th><th>调度</th><th>状态</th><th>进度</th><th>漏洞</th><th>最近运行</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('tasks', page)}`}`
 }
 
 function renderFindings() {
@@ -515,7 +515,7 @@ function renderFindings() {
     </div>
     ${page.total === 0
       ? `<div class="empty"><strong>没有匹配的漏洞</strong>运行审计任务后，Agent 上报的漏洞会出现在这里。</div>`
-      : `<div class="table-wrap"><table><thead><tr><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('findings', page)}`}`
+      : `<div class="table-wrap"><table class="resizable" data-table="findings"><thead><tr><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('findings', page)}`}`
 }
 
 function renderPrompts() {
@@ -620,7 +620,7 @@ function renderRuns() {
       ? (state.data.runs.length === 0
           ? '<div class="empty"><strong>暂无运行记录</strong>启动任务后这里会显示每次审计的状态、耗时与发现数量。</div>'
           : '<div class="empty"><strong>没有匹配的运行记录</strong>换个关键词再试。</div>')
-      : `<div class="table-wrap"><table><thead><tr><th>运行</th><th>状态</th><th>进度</th><th>触发</th><th>开始</th><th>结束</th><th>漏洞</th><th>结论</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('runs', page)}`}`
+      : `<div class="table-wrap"><table class="resizable" data-table="runs"><thead><tr><th>运行</th><th>状态</th><th>进度</th><th>触发</th><th>开始</th><th>结束</th><th>漏洞</th><th>结论</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('runs', page)}`}`
 }
 
 /** Populate the tab badge without switching or re-rendering the panel. */
@@ -712,7 +712,7 @@ function renderSessions() {
     </div>
     ${page.total === 0
       ? `<div class="empty"><strong>${archived ? '暂无归档会话' : '暂无会话'}</strong>${query ? '没有匹配的会话，换个关键词再试。' : archived ? '归档后的会话会出现在这里，可随时恢复。' : 'DSH 产生的会话会自动显示在这里。'}</div>`
-      : `<div class="table-wrap"><table><thead><tr><th class="check-col"></th><th>会话</th><th>工作目录</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('sessions', page)}`}`
+      : `<div class="table-wrap"><table class="resizable" data-table="sessions"><thead><tr><th class="check-col"></th><th>会话</th><th>工作目录</th><th>创建时间</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('sessions', page)}`}`
 }
 
 function renderSettings() {
@@ -752,7 +752,144 @@ function renderSettings() {
     </div>`
 }
 
+/** Default column widths (percent) for the resizable tables. */
+const COLUMN_DEFAULTS = {
+  tasks: [20, 12, 8, 8, 17, 8, 10, 17],
+  findings: [7, 28, 31, 8, 12, 14],
+  runs: [14, 8, 14, 7, 9, 9, 6, 20, 13],
+  sessions: [5, 27, 32, 12, 10, 14],
+}
+const COLUMN_STORAGE = 'dsh-code-audit:columns:'
+
+function storedColumnWidths(name, count) {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(COLUMN_STORAGE + name) || 'null')
+    if (
+      Array.isArray(parsed)
+      && parsed.length === count
+      && parsed.every(width => Number.isFinite(width) && width > 0)
+    ) {
+      return parsed
+    }
+  } catch {
+    // localStorage may be unavailable or hold malformed data
+  }
+  return COLUMN_DEFAULTS[name] ?? null
+}
+
+function saveColumnWidths(name, widths) {
+  try {
+    localStorage.setItem(COLUMN_STORAGE + name, JSON.stringify(widths.map(width => Number(width.toFixed(2)))))
+  } catch {
+    // ignore storage failures
+  }
+}
+
+/** Intrinsic width of the action column so its buttons never wrap. */
+function actionColumnWidth(table) {
+  let width = 0
+  table.querySelectorAll('tbody tr').forEach(row => {
+    const group = row.lastElementChild?.querySelector('.btn-group')
+    if (group) width = Math.max(width, group.scrollWidth)
+  })
+  // 26px covers the cell's left/right padding.
+  return width ? Math.ceil(width) + 26 : 0
+}
+
+/** Action column keeps one line; the other columns share the remaining space. */
+function applyTableWidths(table) {
+  const name = table.dataset.table
+  const headers = [...table.querySelectorAll('thead th')]
+  const tableWidth = table.getBoundingClientRect().width
+  if (!name || !tableWidth || headers.length < 2) return
+  const stored = storedColumnWidths(name, headers.length)
+  if (!stored) return
+  const last = headers.length - 1
+  const actionPercent = Math.min(
+    92,
+    Math.max(stored[last], (actionColumnWidth(table) / tableWidth) * 100),
+  )
+  const weights = stored.slice(0, last)
+  const weightSum = weights.reduce((total, weight) => total + weight, 0) || 1
+  const budget = Math.max(0, 100 - actionPercent)
+  headers.forEach((th, index) => {
+    const percent = index === last ? actionPercent : (weights[index] / weightSum) * budget
+    th.style.width = `${percent}%`
+  })
+}
+
+/** Drag the divider on a header's right edge to resize its column. */
+function startColumnDrag(event, table, index) {
+  if (event.button !== 0) return
+  event.preventDefault()
+  event.stopPropagation()
+  const headers = [...table.querySelectorAll('thead th')]
+  const tableWidth = table.getBoundingClientRect().width
+  if (!tableWidth || headers.length < 2) return
+  const last = headers.length - 1
+  const startX = event.clientX
+  const startWidths = headers.map(th => (th.getBoundingClientRect().width / tableWidth) * 100)
+  const pairWidth = startWidths[index] + startWidths[index + 1]
+  const minPercent = Math.max(1.5, (56 / tableWidth) * 100)
+  // Keep the action column wide enough for its buttons to stay on one line.
+  const minRight = index + 1 === last
+    ? Math.max(minPercent, (actionColumnWidth(table) / tableWidth) * 100)
+    : minPercent
+  const next = startWidths.slice()
+  const move = moveEvent => {
+    const delta = ((moveEvent.clientX - startX) / tableWidth) * 100
+    const left = Math.max(
+      minPercent,
+      Math.min(pairWidth - minRight, startWidths[index] + delta),
+    )
+    next[index] = left
+    next[index + 1] = pairWidth - left
+    headers.forEach((th, column) => { th.style.width = `${next[column]}%` })
+  }
+  const stop = () => {
+    document.removeEventListener('pointermove', move)
+    document.removeEventListener('pointerup', stop)
+    document.removeEventListener('pointercancel', stop)
+    document.body.classList.remove('col-resizing')
+    saveColumnWidths(table.dataset.table, next)
+    applyTableWidths(table)
+  }
+  document.body.classList.add('col-resizing')
+  document.addEventListener('pointermove', move)
+  document.addEventListener('pointerup', stop)
+  document.addEventListener('pointercancel', stop)
+}
+
+/** Apply saved/default widths and attach resize handles after each render. */
+function bindResizableTables() {
+  panel().querySelectorAll('table.resizable').forEach(table => {
+    const name = table.dataset.table
+    const headers = [...table.querySelectorAll('thead th')]
+    if (!name || headers.length < 2) return
+    applyTableWidths(table)
+    headers.forEach((th, index) => {
+      if (index === headers.length - 1) return
+      const handle = document.createElement('span')
+      handle.className = 'col-resizer'
+      handle.title = '拖动调整列宽，双击恢复默认'
+      handle.addEventListener('pointerdown', event => startColumnDrag(event, table, index))
+      handle.addEventListener('dblclick', event => {
+        event.preventDefault()
+        event.stopPropagation()
+        try {
+          localStorage.removeItem(COLUMN_STORAGE + name)
+        } catch {
+          // ignore
+        }
+        applyTableWidths(table)
+      })
+      th.appendChild(handle)
+    })
+  })
+}
+
 function bindPanelExtras() {
+  bindResizableTables()
   panel().querySelectorAll('[data-filter]').forEach(node => {
     node.addEventListener(node.tagName === 'SELECT' ? 'change' : 'input', event => {
       const key = event.target.dataset.filter
@@ -1705,12 +1842,20 @@ function bindEvents() {
 }
 
 async function poll() {
-  if (document.hidden || state.modalOpen) return
+  if (document.hidden || state.modalOpen || document.body.classList.contains('col-resizing')) return
   const active = document.activeElement
   if (active && active.closest('#panel') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) return
   await load({ silent: true })
 }
 
 bindEvents()
+// Window resizing can make the action column too narrow for one-line buttons.
+let columnResizeTimer = null
+window.addEventListener('resize', () => {
+  if (columnResizeTimer) clearTimeout(columnResizeTimer)
+  columnResizeTimer = setTimeout(() => {
+    panel().querySelectorAll('table.resizable').forEach(applyTableWidths)
+  }, 150)
+})
 load().then(loadSessionCount)
 setInterval(poll, 4000)
