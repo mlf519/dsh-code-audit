@@ -24,6 +24,8 @@ const state = {
   sessionCount: 0,
   sessionView: 'active',
   selectedSessions: new Set(),
+  // taskId -> 'pause' | 'cancel'，请求已发出但任务状态尚未更新的等待态。
+  taskOps: {},
 }
 
 const panel = () => document.getElementById('panel')
@@ -413,6 +415,9 @@ function renderTasks() {
   const page = pageOf(tasks, 'tasks')
   const rows = page.items.map(task => {
     const running = task.status === 'running'
+    // 任务状态已变化（暂停/取消完成）时结束等待态，由新状态重建按钮。
+    if (state.taskOps[task.id] && !running) delete state.taskOps[task.id]
+    const pendingOp = running ? state.taskOps[task.id] : null
     const paused = task.status === 'paused'
     const interrupted = task.status === 'interrupted'
     // 失败的任务只要原会话还在，也支持断点继续。
@@ -439,7 +444,7 @@ function renderTasks() {
       <td class="nowrap">${esc(fmtDate(task.last_run_at))}</td>
       <td class="nowrap"><div class="btn-group">
         ${running
-          ? `<button class="btn small" data-action="pause-task" data-id="${task.id}">暂停</button><button class="btn small danger" data-action="cancel-task" data-id="${task.id}">取消</button>`
+          ? `<button class="btn small" data-action="pause-task" data-id="${task.id}" ${pendingOp ? 'disabled' : ''}>${pendingOp === 'pause' ? '暂停中…' : '暂停'}</button><button class="btn small danger" data-action="cancel-task" data-id="${task.id}" ${pendingOp ? 'disabled' : ''}>${pendingOp === 'cancel' ? '取消中…' : '取消'}</button>`
           : resumable
             ? `<button class="btn small primary" data-action="resume-task" data-id="${task.id}">继续</button><button class="btn small" data-action="run-task" data-id="${task.id}">重新开始</button>`
             : `<button class="btn small primary" data-action="run-task" data-id="${task.id}">运行</button>`}
@@ -727,8 +732,9 @@ function renderSettings() {
           <div class="field"><label>最大并发审计数</label><input type="number" min="1" step="1" name="maxConcurrentRuns" value="${esc(settings.maxConcurrentRuns ?? 1)}"></div>
           <div class="field"><label>模型回复失败后自动续跑间隔（分钟）</label><input type="number" min="0" max="1440" step="1" name="llmRetryDelayMinutes" value="${esc(settings.llmRetryDelayMinutes ?? 5)}"><div class="hint">回复超时/失败后等待多久自动发送「继续」，0 表示立即，最大 1440（24 小时）。</div></div>
           <div class="field"><label>自动续跑次数上限</label><input type="number" min="0" max="100" step="1" name="llmRetryCount" value="${esc(settings.llmRetryCount ?? 3)}"><div class="hint">达到次数仍未成功才判定任务失败；0 表示不自动续跑。</div></div>
-          <div class="field full"><label>子 agent 审计参数（仅漏洞提示词模式）</label><div class="hint">仅在提示词审计任务开启「多子 agent 审计」时生效；Skill 模式遵循 Skill 自身规则，不使用该参数。子 agent 失败由主对话负责重试一次，两次均失败则标记「审计失败」。</div></div>
+          <div class="field full"><label>子 agent 审计参数</label><div class="hint">并发上限仅在提示词审计任务开启「多子 agent 审计」时生效；无活动超时对提示词多 agent 与 Skill 模式都生效。子 agent 失败由主对话负责重试一次，两次均失败则标记「审计失败」。</div></div>
           <div class="field"><label>子 agent 并发上限</label><input type="number" min="1" max="20" step="1" name="subagentMaxConcurrent" value="${esc(settings.subagentMaxConcurrent ?? 3)}"><div class="hint">单个审计主对话同时运行的前台子 agent 数量，超出的子 agent 排队执行。</div></div>
+          <div class="field"><label>子 agent 无活动超时（分钟）</label><input type="number" min="0" max="1440" step="1" name="subagentTimeoutMinutes" value="${esc(settings.subagentTimeoutMinutes ?? 30)}"><div class="hint">子 agent 超过该时长没有任何会话活动会被中断并标记失败，供主对话重试或上报失败；0 表示不启用。</div></div>
           <div class="field"><label>默认模型服务商（可选）</label><input name="defaultProvider" placeholder="例如 deepseek" value="${esc(settings.defaultProvider ?? '')}"><div class="hint">留空使用 DSH 默认模型。</div></div>
           <div class="field"><label>默认模型（可选）</label><input name="defaultModel" placeholder="例如 deepseek-chat" value="${esc(settings.defaultModel ?? '')}"></div>
           <div class="full"><button class="btn primary" type="submit">保存设置</button></div>
@@ -932,6 +938,7 @@ function bindPanelExtras() {
             llmRetryDelayMinutes: Number(data.get('llmRetryDelayMinutes')),
             llmRetryCount: Number(data.get('llmRetryCount')),
             subagentMaxConcurrent: Number(data.get('subagentMaxConcurrent')),
+            subagentTimeoutMinutes: Number(data.get('subagentTimeoutMinutes')),
             defaultProvider: String(data.get('defaultProvider') ?? ''),
             defaultModel: String(data.get('defaultModel') ?? ''),
           },
@@ -1640,22 +1647,44 @@ async function handleAction(action, target) {
     return
   }
   if (action === 'cancel-task' && task) {
+    if (state.taskOps[task.id]) return
+    state.taskOps[task.id] = 'cancel'
+    renderPanel()
+    // 状态更新依赖轮询；若后端迟迟没有变化，按钮恢复可点击。
+    setTimeout(() => {
+      if (state.taskOps[task.id] !== 'cancel') return
+      delete state.taskOps[task.id]
+      renderPanel()
+    }, 15000)
     try {
       await api(`/tasks/${task.id}/cancel`, { method: 'POST' })
       toast('已请求取消审计')
       await load({ silent: true })
     } catch (error) {
+      if (state.taskOps[task.id] === 'cancel') delete state.taskOps[task.id]
       toast(error.message, true)
+      renderPanel()
     }
     return
   }
   if (action === 'pause-task' && task) {
+    if (state.taskOps[task.id]) return
+    state.taskOps[task.id] = 'pause'
+    renderPanel()
+    // 状态更新依赖轮询；若后端迟迟没有变化，按钮恢复可点击。
+    setTimeout(() => {
+      if (state.taskOps[task.id] !== 'pause') return
+      delete state.taskOps[task.id]
+      renderPanel()
+    }, 15000)
     try {
       await api(`/tasks/${task.id}/pause`, { method: 'POST' })
       toast('已暂停审计，点击「继续」可从中断点恢复')
       await load({ silent: true })
     } catch (error) {
+      if (state.taskOps[task.id] === 'pause') delete state.taskOps[task.id]
       toast(error.message, true)
+      renderPanel()
     }
     return
   }

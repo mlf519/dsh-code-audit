@@ -153,6 +153,7 @@ export function buildState(store, { dataDir, maxConcurrentRuns } = {}) {
       defaultProvider: '',
       defaultModel: '',
       subagentMaxConcurrent: 3,
+      subagentTimeoutMinutes: 30,
     }),
     severities: SEVERITIES,
   }

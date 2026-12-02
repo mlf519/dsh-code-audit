@@ -96,6 +96,18 @@ export class AuditRunner {
     }
   }
 
+  /**
+   * Inactivity limit for a child audit session. A wedged child would otherwise
+   * keep the run waiting forever; 0 disables the watchdog.
+   */
+  subagentTimeoutMs() {
+    const minutes = Number(
+      this.store.getSetting('subagentTimeoutMinutes', this.config.subagentTimeoutMinutes ?? 30),
+    )
+    if (!Number.isFinite(minutes) || minutes <= 0) return 0
+    return Math.min(1440, Math.floor(minutes)) * 60_000
+  }
+
   /** Shared in-memory bookkeeping for a run (fresh start or breakpoint resume). */
   buildEntry({
     handle,
@@ -136,6 +148,10 @@ export class AuditRunner {
       typeStates,
       childPoll: null,
       idleWaiting: false,
+      // 收尾确认：提醒或结束前先等一段时间，避免子 agent 刚派发、列表尚未
+      // 出现，或子 agent 结束后主对话还没开始下一轮时被提前干预。
+      quietChecked: false,
+      quietTimer: null,
       progress,
     }
   }
@@ -199,24 +215,75 @@ export class AuditRunner {
   handleIdle(runId) {
     const entry = this.active.get(runId)
     if (!entry) return
+    // Child liveness is re-queried asynchronously before deciding anything, so
+    // overlapping idle events must not run the decision twice.
+    if (entry.settling) {
+      entry.settleAgain = true
+      return
+    }
+    entry.settling = true
+    entry.settleAgain = false
+    const done = () => {
+      const current = this.active.get(runId)
+      if (!current) return
+      current.settling = false
+      if (current.settleAgain) {
+        current.settleAgain = false
+        this.handleIdle(runId)
+      }
+    }
+    this.settleIdle(runId, entry).then(done, done)
+  }
+
+  async settleIdle(runId, entry) {
+    if (!this.active.has(runId)) return
     if (entry.pauseRequested) {
+      await this.settleStopChildren(entry)
       this.finish(runId, { paused: true })
       return
     }
     if (entry.cancelRequested) {
+      await this.settleStopChildren(entry)
       this.finish(runId, { cancelled: true })
       return
     }
-    // The parent turn can end while child audit sessions are still working.
-    // Keep the run alive until every child has ended (prompt sub-agent mode and
-    // skill mode, whose Skill may delegate work).
-    if (entry.monitorChildren && this.hasPendingChildren(entry)) {
-      entry.idleWaiting = true
-      entry.progress.stage = '等待子 agent'
-      entry.progress.note = this.pendingChildrenNote(entry)
-      this.persistProgress(runId)
-      this.startChildPoll(runId)
+    // A failed parent turn cannot drive its children any further. Stop them
+    // instead of waiting: a foreground child may never return, which would
+    // otherwise postpone the automatic retry forever.
+    if (entry.error) {
+      this.cancelChildren(entry)
+      this.scheduleRetry(runId, entry.error)
       return
+    }
+    // A pending retry owns the run; stale idle decisions must not interfere.
+    if (entry.retryTimer) return
+    // The parent turn can end while child audit sessions are still working.
+    // Query the sub-agent service first: an idle parent only means this turn is
+    // done, not that every child has finished. Keep the run alive and wait.
+    if (entry.monitorChildren || entry.children?.size) {
+      await this.refreshChildren(runId)
+      if (!this.active.has(runId)) return
+      if (this.hasPendingChildren(entry)) {
+        entry.idleWaiting = true
+        // Each waiting period needs its own quiet window: the previous 30
+        // seconds no longer cover children that started after it.
+        entry.quietChecked = false
+        entry.progress.stage = '等待子 agent'
+        entry.progress.note = this.pendingChildrenNote(entry)
+        this.persistProgress(runId)
+        this.startChildPoll(runId)
+        return
+      }
+    }
+    // 子 agent 与主对话都结束后，还要给宿主 30 秒确认窗口：子会话注册可能
+    // 滞后，子 agent 返回后主对话也可能自己开始下一轮，此时都不能提醒。
+    if (!entry.error && this.needsNudge(entry)) {
+      if (!(await this.confirmQuiet(runId, entry))) return
+      if (!this.active.has(runId)) return
+      if (entry.pauseRequested || entry.cancelRequested) {
+        this.handleIdle(runId)
+        return
+      }
     }
     // The parent went idle while some types were never dispatched (for example
     // it stopped after the first batch). Nudge it to create the next batch
@@ -224,7 +291,10 @@ export class AuditRunner {
     if (!entry.error && entry.subagentAudit && this.remainingTypes(entry).length) {
       if (this.nudgeNextBatch(runId, entry)) return
     }
+    // A turn error may also arrive while the checks above are awaiting; the
+    // children of that failed turn are stopped before the retry.
     if (entry.error) {
+      this.cancelChildren(entry)
       this.scheduleRetry(runId, entry.error)
       return
     }
@@ -237,6 +307,67 @@ export class AuditRunner {
       return
     }
     this.finish(runId)
+  }
+
+  /** True when the idle parent still needs a dispatch or summary reminder. */
+  needsNudge(entry) {
+    if (entry.subagentAudit && this.remainingTypes(entry).length > 0) return true
+    return !this.isRunComplete(entry)
+  }
+
+  /**
+   * Delay reminders until the whole run has been quiet for 30 seconds, then
+   * make sure the parent is not in the middle of a new turn and no child has
+   * appeared in the meantime.
+   */
+  async confirmQuiet(runId, entry) {
+    if (!entry.quietChecked) {
+      entry.quietChecked = true
+      this.armQuietCheck(runId, entry)
+      entry.progress.stage = '收尾确认'
+      entry.progress.note = '等待 30 秒，确认子 agent 已结束且主对话不再继续'
+      this.persistProgress(runId)
+      return false
+    }
+    const agent = entry.handle?.agent
+    if (typeof agent?.whenIdle !== 'function') return true
+    // whenIdle() resolves immediately when the parent is idle, and otherwise
+    // waits for the current turn to end, so a resumed parent is never nudged.
+    try {
+      await agent.whenIdle()
+    } catch {
+      // Real failures are reported through the turn/end path.
+    }
+    if (!this.active.has(runId)) return false
+    if (entry.pauseRequested || entry.cancelRequested) {
+      this.handleIdle(runId)
+      return false
+    }
+    if (entry.monitorChildren || entry.children?.size) {
+      await this.refreshChildren(runId)
+      if (!this.active.has(runId)) return false
+      if (this.hasPendingChildren(entry)) {
+        entry.idleWaiting = true
+        // The window was consumed by children that are still running; when
+        // they end the next settle needs a fresh 30 seconds.
+        entry.quietChecked = false
+        entry.progress.stage = '等待子 agent'
+        entry.progress.note = this.pendingChildrenNote(entry)
+        this.persistProgress(runId)
+        this.startChildPoll(runId)
+        return false
+      }
+    }
+    return true
+  }
+
+  armQuietCheck(runId, entry) {
+    if (entry.quietTimer) clearTimeout(entry.quietTimer)
+    entry.quietTimer = setTimeout(() => {
+      entry.quietTimer = null
+      this.handleIdle(runId)
+    }, 30_000)
+    entry.quietTimer.unref?.()
   }
 
   /** The audit is complete only after the main conversation submitted a summary. */
@@ -266,6 +397,9 @@ export class AuditRunner {
       this.handleIdle(runId)
       return true
     }
+    // The reminder starts a new turn; require another quiet window before any
+    // further reminder so overlapping idle events cannot double-send.
+    entry.quietChecked = false
     this.watchIdle(runId)
     return true
   }
@@ -319,13 +453,14 @@ export class AuditRunner {
       this.handleIdle(runId)
       return true
     }
+    // Require a fresh quiet window before the next reminder.
+    entry.quietChecked = false
     this.watchIdle(runId)
     return true
   }
 
   /** True while any child audit session is still running. */
   hasPendingChildren(entry) {
-    if (!entry.monitorChildren) return false
     for (const child of entry.children?.values() ?? []) {
       if (child.status === 'running') return true
     }
@@ -377,9 +512,10 @@ export class AuditRunner {
     entry.childPoll.unref?.()
   }
 
-  async syncChildren(runId) {
+  /** Re-read child liveness from the DSH sub-agent service. */
+  async refreshChildren(runId) {
     const entry = this.active.get(runId)
-    if (!entry) return
+    if (!entry) return false
     let children = null
     try {
       children = await this.ctx.subagents?.listChildren?.(entry.sessionId)
@@ -387,12 +523,19 @@ export class AuditRunner {
       children = null
     }
     if (Array.isArray(children)) {
+      // listChildren only guarantees { id, activity }; do not filter on extra
+      // fields such as kind, or live children would be treated as ended.
       const running = new Set(
         children
-          .filter(child => child?.kind === 'child' && child?.activity === 'running')
+          .filter(child => child?.activity === 'running')
           .map(child => String(child.id ?? ''))
-          .filter(Boolean),
+          .filter(id => id && id !== String(entry.sessionId)),
       )
+      // The live registry is authoritative; a stale catalog entry must not
+      // mark a child as ended while its Agent is still running.
+      for (const childId of this.liveChildAgents(entry).map(agent => String(agent.id ?? ''))) {
+        if (childId) running.add(childId)
+      }
       for (const [childId, child] of entry.children) {
         if (child.status === 'running' && !running.has(childId)) {
           child.status = 'ended'
@@ -401,12 +544,97 @@ export class AuditRunner {
       }
       for (const childId of running) {
         if (entry.children.has(childId)) continue
-        entry.children.set(childId, { status: 'running', failed: false, startedAt: nowIso() })
+        entry.children.set(childId, {
+          status: 'running',
+          failed: false,
+          startedAt: nowIso(),
+          lastActiveAt: nowIso(),
+        })
         this.childRuns.set(childId, runId)
       }
       this.recountSubagents(entry)
       this.touchProgress(runId)
     }
+    // Newer hosts removed listChildren; discover running children from the
+    // live Agent registry so monitoring and cancellation still see them.
+    const live = this.liveChildAgents(entry)
+    for (const agent of live) {
+      const childId = String(agent.id ?? '')
+      if (!childId || childId === String(entry.sessionId) || entry.children.has(childId)) continue
+      entry.children.set(childId, {
+        status: 'running',
+        failed: false,
+        startedAt: nowIso(),
+        lastActiveAt: nowIso(),
+      })
+      this.childRuns.set(childId, runId)
+    }
+    if (live.length) {
+      this.recountSubagents(entry)
+      this.touchProgress(runId)
+    }
+    // The watchdog also runs when listChildren is unavailable: silence is
+    // measured from the child lifecycle events kept in memory.
+    this.expireTimedOutChildren(runId, entry)
+    return Array.isArray(children) || live.length > 0
+  }
+
+  /** Interrupt children that have been silent longer than the timeout. */
+  expireTimedOutChildren(runId, entry) {
+    const timeoutMs = this.subagentTimeoutMs()
+    if (!timeoutMs) return
+    const now = Date.now()
+    for (const [childId, child] of entry.children) {
+      if (child.status !== 'running') continue
+      const last = Date.parse(child.lastActiveAt ?? child.startedAt ?? '')
+      if (!Number.isFinite(last) || now - last <= timeoutMs) continue
+      this.expireChild(runId, entry, childId, child, timeoutMs)
+    }
+  }
+
+  /**
+   * Stop a wedged child and treat it as failed so the run can move on. The
+   * parent's pending sub-agent call returns with the interruption, after which
+   * the usual type/summary checks decide what to do next.
+   */
+  expireChild(runId, entry, childId, child, timeoutMs) {
+    const parentAgent = entry.handle?.agent
+    const registry = this.agentsService()
+    let interrupted = false
+    try {
+      const agent = registry?.get?.(childId)
+      if (agent?.cancel) {
+        agent.cancel({ kind: 'parent' })
+        interrupted = true
+      }
+    } catch {
+      interrupted = false
+    }
+    if (!interrupted) {
+      try {
+        this.ctx.subagents?.interrupt?.(childId, parentAgent
+          ? { kind: 'ancestor', agent: parentAgent }
+          : { kind: 'user' })
+      } catch {
+        // The child may already be gone; local state still moves on.
+      }
+    }
+    child.status = 'ended'
+    child.failed = true
+    child.timedOut = true
+    this.childRuns.delete(childId)
+    const minutes = Math.max(1, Math.round(timeoutMs / 60_000))
+    entry.progress.stage = '子 agent 超时'
+    entry.progress.note = `子 agent 超过 ${minutes} 分钟无活动，已中断并等待主对话处理`
+    this.recountSubagents(entry)
+    this.persistProgress(runId)
+  }
+
+  async syncChildren(runId) {
+    const entry = this.active.get(runId)
+    if (!entry) return
+    await this.refreshChildren(runId)
+    if (!this.active.has(runId)) return
     // Only re-check when the parent was already idle; otherwise this would
     // finish a run whose parent is still working.
     if (entry.idleWaiting) this.syncReportFile(entry.taskId)
@@ -431,15 +659,62 @@ export class AuditRunner {
     return this.sessionRuns.get(sessionId) ?? this.childRuns.get(sessionId)
   }
 
+  /**
+   * The run that owns a subagent lifecycle event. `info.parentSessionId` is the
+   * durable direct creator and is present even when the host dispatches the
+   * event without a live `parent` Agent.
+   */
+  runIdForSubagent(info, parent) {
+    const parentSessionId = String(info?.parentSessionId ?? '')
+    if (parentSessionId) {
+      const mapped = this.sessionRuns.get(parentSessionId) ?? this.childRuns.get(parentSessionId)
+      if (mapped) return mapped
+    }
+    return this.runIdForParent(parent)
+  }
+
   /** Track a child audit session started by the parent audit agent. */
   onSubagentStart(info, parent) {
-    const runId = this.runIdForParent(parent)
+    const runId = this.runIdForSubagent(info, parent)
     if (!runId) return
     const entry = this.active.get(runId)
     const childId = String(info?.id ?? '')
-    if (!entry || !childId) return
+    if (!childId) return
+    if (!entry) {
+      // A paused/cancelled run must not gain new children; stop them and the
+      // turn that spawned them.
+      const stopped = this.paused.get(runId)
+      if (stopped) {
+        this.cancelChild(stopped, childId)
+        try {
+          stopped.handle?.agent?.cancel({ kind: 'user' })
+        } catch {
+          // Agent may already be idle.
+        }
+      }
+      return
+    }
+    if (entry.pauseRequested || entry.cancelRequested) {
+      // The parent started another child while being paused/cancelled (for
+      // example it retried a type after its children were interrupted). Kill
+      // the child and abort the turn that created it.
+      this.cancelChild(entry, childId)
+      this.recountSubagents(entry)
+      try {
+        entry.handle?.agent?.cancel({ kind: 'user' })
+      } catch {
+        // Agent may already be idle.
+      }
+      this.touchProgress(runId)
+      return
+    }
     if (!entry.children.has(childId)) {
-      entry.children.set(childId, { status: 'running', failed: false, startedAt: nowIso() })
+      entry.children.set(childId, {
+        status: 'running',
+        failed: false,
+        startedAt: nowIso(),
+        lastActiveAt: nowIso(),
+      })
     }
     this.childRuns.set(childId, runId)
     this.recountSubagents(entry)
@@ -447,13 +722,23 @@ export class AuditRunner {
       entry.progress.stage = '子 agent 审计'
       entry.progress.note = `${this.countChildren(entry, 'running')} 个子 agent 正在审计`
     }
+    // A new child invalidates the previous quiet window, whether or not its
+    // timer is still pending.
+    entry.quietChecked = false
+    if (entry.quietTimer) {
+      clearTimeout(entry.quietTimer)
+      entry.quietTimer = null
+      this.touchProgress(runId)
+      this.handleIdle(runId)
+      return
+    }
     this.touchProgress(runId)
   }
 
   /** A child audit session ended; the run may now be ready to finish. */
   onSubagentEnd(info, parent) {
     const childId = String(info?.id ?? '')
-    const runId = this.runIdForParent(parent) ?? this.childRuns.get(childId)
+    const runId = this.runIdForSubagent(info, parent) ?? this.childRuns.get(childId)
     if (!runId) return
     const entry = this.active.get(runId)
     this.childRuns.delete(childId)
@@ -473,46 +758,190 @@ export class AuditRunner {
     }
   }
 
-  /** Best-effort cancel of the child sessions of a run. */
+  /** Live agent registry; some hosts expose it only through ctx.get(). */
+  agentsService() {
+    try {
+      return this.ctx.get?.('agents') ?? this.ctx.agents
+    } catch {
+      return undefined
+    }
+  }
+
+  /** True when the agent's creation chain reaches the audit session. */
+  isChildAgent(agent, sessionId) {
+    const target = String(sessionId ?? '')
+    if (!agent || !target) return false
+    const visited = new Set([String(agent.id ?? '')])
+    let header = agent.session?.header
+    while (header?.origin === 'subagent' && header.parentSession) {
+      const parentId = String(header.parentSession)
+      if (parentId === target) return true
+      if (visited.has(parentId)) return false
+      visited.add(parentId)
+      let parent
+      try {
+        parent = this.agentsService()?.get?.(parentId)
+      } catch {
+        parent = undefined
+      }
+      if (!parent?.session) return false
+      header = parent.session.header
+    }
+    return false
+  }
+
+  /** Running agents whose creation chain starts at this audit session. */
+  liveChildAgents(entry) {
+    const agents = this.agentsService()
+    if (typeof agents?.list !== 'function') return []
+    try {
+      return agents.list().filter(agent =>
+        agent?.status === 'running' && this.isChildAgent(agent, entry.sessionId),
+      )
+    } catch {
+      return []
+    }
+  }
+
+  /** Cancel every child of a run that has not already ended. */
   cancelChildren(entry) {
     if (!entry.children) return
-    const parentAgent = entry.handle?.agent
-    let registry
-    try {
-      registry = this.ctx.get?.('agents') ?? this.ctx.agents
-    } catch {
-      registry = null
+    for (const [childId, child] of entry.children) {
+      if (child.status === 'ended') continue
+      this.cancelChild(entry, childId)
     }
-    for (const childId of entry.children.keys()) {
-      let cancelled = false
-      // One-shot and continuable children are both live agents, so cancelling
-      // through the registry stops their current turn immediately.
-      try {
-        const agent = registry?.get?.(childId)
-        if (agent?.cancel) {
-          agent.cancel({ kind: 'parent' })
-          cancelled = true
-        }
-      } catch {
-        cancelled = false
+    if (entry.monitorChildren) this.recountSubagents(entry)
+  }
+
+  /**
+   * Cancel one child through the agent registry, falling back to the sub-agent
+   * service. Local state is updated even when both channels fail.
+   */
+  cancelChild(entry, childId) {
+    const parentAgent = entry.handle?.agent
+    const registry = this.agentsService()
+    let cancelled = false
+    // One-shot and continuable children are both live agents, so cancelling
+    // through the registry stops their current turn immediately.
+    try {
+      const agent = registry?.get?.(childId)
+      if (agent?.cancel) {
+        agent.cancel({ kind: 'parent' })
+        cancelled = true
       }
-      if (!cancelled) {
+    } catch {
+      cancelled = false
+    }
+    if (!cancelled) {
+      try {
+        this.ctx.subagents?.interrupt?.(childId, parentAgent
+          ? { kind: 'ancestor', agent: parentAgent }
+          : { kind: 'user' })
+      } catch {
+        // A user-authorised interrupt does not need a live parent Agent.
         try {
-          this.ctx.subagents?.interrupt?.(childId, parentAgent
-            ? { kind: 'ancestor', agent: parentAgent }
-            : { kind: 'user', parentSessionId: entry.sessionId })
+          this.ctx.subagents?.interrupt?.(childId, { kind: 'user' })
         } catch {
           // Child may already be gone; nothing left to cancel.
         }
       }
-      const child = entry.children.get(childId)
-      if (child) {
-        child.status = 'cancelled'
-        child.failed = true
+    }
+    let child = entry.children.get(childId)
+    if (!child) {
+      child = { status: 'running', failed: false, startedAt: nowIso(), lastActiveAt: nowIso() }
+      entry.children.set(childId, child)
+    }
+    if (child.status !== 'ended') {
+      child.status = 'cancelled'
+      child.failed = true
+    }
+    this.childRuns.delete(childId)
+  }
+
+  /**
+   * Child ids that are still running. Newer hosts removed the durable
+   * `subagents.listChildren` catalog, so the live Agent registry is the
+   * authoritative fallback.
+   */
+  async listRunningChildIds(entry) {
+    const ids = new Set()
+    try {
+      const children = await this.ctx.subagents?.listChildren?.(entry.sessionId)
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          if (child?.activity !== 'running') continue
+          const id = String(child.id ?? '')
+          if (id && id !== String(entry.sessionId)) ids.add(id)
+        }
       }
-      this.childRuns.delete(childId)
+    } catch {
+      // Catalog unavailable; the live registry below still covers children.
+    }
+    for (const agent of this.liveChildAgents(entry)) {
+      const id = String(agent.id ?? '')
+      if (id) ids.add(id)
+    }
+    return [...ids]
+  }
+
+  /**
+   * Stop every child of a run before it is marked paused/cancelled. Children
+   * the runner had not discovered yet are taken from the sub-agent service,
+   * and cancellation is re-issued until the service reports no running child
+   * or the confirmation window expires. Applies to prompt and Skill modes.
+   */
+  async stopChildren(entry, runId) {
+    if (!entry.children) return
+    const deadline = Date.now() + 3000
+    for (;;) {
+      const local = []
+      for (const [childId, child] of entry.children) {
+        if (child.status !== 'ended') local.push(childId)
+      }
+      const running = await this.listRunningChildIds(entry)
+      const targets = new Set([...local, ...running])
+      for (const childId of targets) this.cancelChild(entry, childId)
+      // Cancel live descendants directly as well: the registry is the same
+      // source DSH uses when it stops a session's sub-agents.
+      for (const agent of this.liveChildAgents(entry)) {
+        try {
+          agent.cancel({ kind: 'parent' })
+        } catch {
+          // Already settled; nothing left to stop.
+        }
+      }
+      if (entry.monitorChildren) this.recountSubagents(entry)
+      if (!running.length || Date.now() >= deadline) break
+      await new Promise(resolve => setTimeout(resolve, 400))
+    }
+    // Nothing may keep the paused/cancelled run waiting on a child.
+    for (const child of entry.children.values()) {
+      if (child.status !== 'running') continue
+      child.status = 'cancelled'
+      child.failed = true
     }
     if (entry.monitorChildren) this.recountSubagents(entry)
+    // Interrupting children can make the parent process their aborted tool
+    // results in a new turn; cancel it again so it cannot spawn a replacement.
+    if (entry.pauseRequested || entry.cancelRequested) {
+      try {
+        entry.handle?.agent?.cancel({ kind: 'user' })
+      } catch {
+        // Agent may already be idle.
+      }
+    }
+    this.persistProgress(runId)
+  }
+
+  /** Wait for the in-flight child cancellation before finalizing a run. */
+  async settleStopChildren(entry) {
+    if (!entry.stopChildren) return
+    try {
+      await entry.stopChildren
+    } catch {
+      // Local bookkeeping already marks the remaining children cancelled.
+    }
+    entry.stopChildren = null
   }
 
   /** Clear every timer a run owns, used when pausing/cancelling/finishing. */
@@ -525,6 +954,10 @@ export class AuditRunner {
       clearTimeout(entry.finishTimer)
       entry.finishTimer = null
     }
+    if (entry.quietTimer) {
+      clearTimeout(entry.quietTimer)
+      entry.quietTimer = null
+    }
   }
 
   /**
@@ -536,6 +969,13 @@ export class AuditRunner {
     entry.finishTimer = setTimeout(() => {
       entry.finishTimer = null
       if (this.active.get(runId) !== entry) return
+      // The parent may have started another turn while we were waiting for
+      // idle; stop it so a paused/cancelled run cannot keep working.
+      try {
+        entry.handle?.agent?.cancel({ kind: 'user' })
+      } catch {
+        // Agent may already be idle.
+      }
       this.finish(runId, options)
     }, delayMs)
     entry.finishTimer.unref?.()
@@ -549,6 +989,13 @@ export class AuditRunner {
   scheduleRetry(runId, error) {
     const entry = this.active.get(runId)
     if (!entry) return
+    // The retry owns the run from here on; drop a pending quiet check so it
+    // cannot fire a reminder while waiting for the retry.
+    if (entry.quietTimer) {
+      clearTimeout(entry.quietTimer)
+      entry.quietTimer = null
+    }
+    entry.quietChecked = false
     const limit = RetryCount(this.store.getSetting('llmRetryCount', this.config.llmRetryCount ?? 3))
     if (entry.retries >= limit) {
       this.finish(runId, { error })
@@ -815,11 +1262,15 @@ export class AuditRunner {
     // woken by a stale child-end event while the parent is still working.
     entry.idleWaiting = false
     this.clearRunTimers(entry)
-    this.cancelChildren(entry)
+    // Confirm every child stops before the run is recorded as paused.
+    entry.stopChildren = this.stopChildren(entry, runId)
     if (entry.retryTimer) {
       clearTimeout(entry.retryTimer)
       entry.retryTimer = null
-      this.finish(runId, { paused: true })
+      entry.stopChildren.then(
+        () => this.finish(runId, { paused: true }),
+        () => this.finish(runId, { paused: true }),
+      )
       return
     }
     try {
@@ -848,6 +1299,9 @@ export class AuditRunner {
     entry.error = null
     entry.retries = 0
     entry.idleWaiting = false
+    entry.quietChecked = false
+    // A pause normally waits for this before finishing; drop any stale handle.
+    entry.stopChildren = null
     entry.nudges = 0
     entry.summaryNudges = 0
     entry.progress.retry = null
@@ -857,8 +1311,12 @@ export class AuditRunner {
     this.store.updateRun(runId, { status: 'running', finished_at: null, error: null, progress: entry.progress })
     this.store.updateTask(entry.taskId, { status: 'running' })
     const remaining = entry.subagentAudit ? this.remainingTypes(entry) : []
+    // Skill 模式无法预知主对话要创建哪些子 agent，只做通用提醒。
+    const skillHint = entry.auditMode === 'skill'
+      ? '请检查是否还有未完成的子 agent 工作；如有，请重新创建子 agent 执行。'
+      : ''
     const resumeText = `继续。上一次审计被用户暂停，请从中断处继续完成剩余的审计工作，不要重复已经完成的部分。${
-      remaining.length ? `以下类型尚未完成，请为它们重新创建子 agent：${remaining.join('、')}。` : ''
+      remaining.length ? `以下类型尚未完成，请为它们重新创建子 agent：${remaining.join('、')}。` : skillHint
     }`
     try {
       entry.handle.agent.followup(entry.createUserMessage({
@@ -981,8 +1439,11 @@ export class AuditRunner {
     const reason = failedRun && run.error
       ? `上一次审计因错误停止（${clip(run.error, 160)}）。`
       : '上一次审计因意外中断而停止。'
+    const skillHint = entry.auditMode === 'skill'
+      ? '请检查是否还有未完成的子 agent 工作；如有，请重新创建子 agent 执行。'
+      : ''
     const resumeText = `继续。${reason}请先核对已经完成的部分，再从断点继续，不要重复已完成的工作。${
-      remaining.length ? `以下类型尚未完成，请为它们重新创建子 agent：${remaining.join('、')}。` : ''
+      remaining.length ? `以下类型尚未完成，请为它们重新创建子 agent：${remaining.join('、')}。` : skillHint
     }全部完成后必须调用 code_audit_submit_summary 提交本次审计总结。`
     try {
       handle.agent.followup(createUserMessage({
@@ -1077,11 +1538,15 @@ export class AuditRunner {
     entry.cancelRequested = true
     entry.pauseRequested = false
     this.clearRunTimers(entry)
-    this.cancelChildren(entry)
+    // Confirm every child stops before the run is recorded as cancelled.
+    entry.stopChildren = this.stopChildren(entry, runId)
     if (entry.retryTimer) {
       clearTimeout(entry.retryTimer)
       entry.retryTimer = null
-      this.finish(runId, { cancelled: true })
+      entry.stopChildren.then(
+        () => this.finish(runId, { cancelled: true }),
+        () => this.finish(runId, { cancelled: true }),
+      )
       return
     }
     try {
@@ -1101,6 +1566,12 @@ export class AuditRunner {
     const isChild = !parentRunId
     const entry = this.active.get(runId)
     if (!entry) return
+    // Any child session event proves the child is still alive; the watchdog
+    // measures silence, not total runtime.
+    if (isChild) {
+      const child = entry.children.get(session.id)
+      if (child && child.status === 'running') child.lastActiveAt = nowIso()
+    }
     const run = this.store.getRun(runId)
     if (!run?.trajectory_path) return
     try {

@@ -134,6 +134,11 @@ async function handleApi(req, res, url, route, context) {
         if (!Number.isFinite(value) || value < 1 || value > 20) throw httpError(400, '子 agent 并发上限必须为 1–20')
         updates.push(['subagentMaxConcurrent', Math.floor(value)])
       }
+      if (body.subagentTimeoutMinutes !== undefined) {
+        const value = Number(body.subagentTimeoutMinutes)
+        if (!Number.isFinite(value) || value < 0 || value > 1440) throw httpError(400, '子 agent 无活动超时必须为 0–1440 分钟')
+        updates.push(['subagentTimeoutMinutes', Math.floor(value)])
+      }
       if (body.defaultProvider !== undefined) updates.push(['defaultProvider', String(body.defaultProvider).trim()])
       if (body.defaultModel !== undefined) updates.push(['defaultModel', String(body.defaultModel).trim()])
       for (const [key, value] of updates) store.setSetting(key, value)
