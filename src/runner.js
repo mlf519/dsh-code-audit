@@ -130,6 +130,9 @@ export class AuditRunner {
       cancelRequested: false,
       pauseRequested: false,
       retryTimer: null,
+      // 每次安排续跑都递增；旧定时器到点后发现序号变化就不再发送，
+      // 避免重复排期或已被新轮次覆盖的过期消息进入输入队列。
+      retrySeq: 0,
       finishTimer: null,
       nudges: 0,
       summaryNudges: 0,
@@ -195,6 +198,32 @@ export class AuditRunner {
     if (!result.synced) return null
     invalidateDshSkills(this.ctx)
     return findDshSkillMirror(skill) ?? { name: result.name, dir: result.dir }
+  }
+
+  /** 续跑发送前的静默确认窗口，给慢启动的恢复轮次留出时间。 */
+  retryConfirmMs() {
+    return 30_000
+  }
+
+  /**
+   * 探测主对话当前是否空闲。whenIdle() 在空闲时会立即 resolve，
+   * 运行中则持续等待；这里用短超时把“仍在运行”识别出来，
+   * 避免续跑消息被 followup 排进待发送队列。
+   */
+  async agentIdleNow(entry, waitMs = 600) {
+    const agent = entry?.handle?.agent
+    if (!agent || typeof agent.whenIdle !== 'function') return true
+    let timer = null
+    const timeout = new Promise(resolve => {
+      timer = setTimeout(() => resolve('timeout'), waitMs)
+      timer.unref?.()
+    })
+    const idle = Promise.resolve()
+      .then(() => agent.whenIdle())
+      .then(() => 'idle', () => 'error')
+    const result = await Promise.race([idle, timeout])
+    if (timer) clearTimeout(timer)
+    return result === 'idle'
   }
 
   /** Wait for the agent to become idle, then either continue or finish. */
@@ -989,6 +1018,13 @@ export class AuditRunner {
   scheduleRetry(runId, error) {
     const entry = this.active.get(runId)
     if (!entry) return
+    // 同一运行只保留一个续跑定时器；重复排期时旧定时器必须作废。
+    if (entry.retryTimer) {
+      clearTimeout(entry.retryTimer)
+      entry.retryTimer = null
+    }
+    entry.retrySeq = (entry.retrySeq ?? 0) + 1
+    const retrySeq = entry.retrySeq
     // The retry owns the run from here on; drop a pending quiet check so it
     // cannot fire a reminder while waiting for the retry.
     if (entry.quietTimer) {
@@ -1012,12 +1048,79 @@ export class AuditRunner {
     entry.progress.retry = { attempt: next, limit, at: retryAt, reason: clip(error, 200) }
     entry.progress.percent = Math.max(entry.progress.percent ?? 0, 10)
     this.persistProgress(runId)
-    entry.retryTimer = setTimeout(() => {
+    entry.retryTimer = setTimeout(async () => {
       const current = this.active.get(runId)
-      if (!current) return
+      if (!current || current !== entry) return
       current.retryTimer = null
       if (current.pauseRequested || current.cancelRequested) {
         this.finish(runId, current.pauseRequested ? { paused: true } : { cancelled: true })
+        return
+      }
+      // 排期已被新的错误或恢复轮次取代，旧定时器不再发送。
+      if (current.retrySeq !== retrySeq) return
+      // 发送前状态检查：主对话必须已经空闲。报错后宿主可能已自行续跑，
+      // 此时 followup 只会把消息排进待发送队列，必须跳过。
+      const idle = await this.agentIdleNow(current)
+      if (this.active.get(runId) !== current) return
+      if (current.retrySeq !== retrySeq) return
+      if (current.pauseRequested || current.cancelRequested) {
+        this.finish(runId, current.pauseRequested ? { paused: true } : { cancelled: true })
+        return
+      }
+      if (!idle) {
+        current.progress.retry = null
+        current.progress.stage = '继续审计'
+        current.progress.note = '检测到主对话仍在运行，已跳过本次自动续跑'
+        this.persistProgress(runId)
+        this.watchIdle(runId)
+        return
+      }
+      // 30 秒静默确认：宿主恢复轮次可能启动较慢，确认窗口内没有新的
+      // 轮次或错误后才真正投递，避免消息被排进待发送队列。
+      current.progress.stage = '续跑确认'
+      current.progress.note = '等待 30 秒，确认主对话没有自行续跑'
+      this.persistProgress(runId)
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, this.retryConfirmMs())
+        timer.unref?.()
+      })
+      if (this.active.get(runId) !== current) return
+      if (current.retrySeq !== retrySeq) return
+      if (current.pauseRequested || current.cancelRequested) {
+        this.finish(runId, current.pauseRequested ? { paused: true } : { cancelled: true })
+        return
+      }
+      // 确认期间如果又出现新的错误，交给新一轮重试，避免重复发送。
+      if (current.error) {
+        this.scheduleRetry(runId, current.error)
+        return
+      }
+      // 确认期间已经提交总结说明审计已完成，不再补发续跑指令。
+      if (this.isRunComplete(current)) {
+        this.finish(runId)
+        return
+      }
+      const stillIdle = await this.agentIdleNow(current)
+      if (this.active.get(runId) !== current) return
+      if (current.retrySeq !== retrySeq) return
+      if (current.pauseRequested || current.cancelRequested) {
+        this.finish(runId, current.pauseRequested ? { paused: true } : { cancelled: true })
+        return
+      }
+      if (!stillIdle) {
+        current.progress.retry = null
+        current.progress.stage = '继续审计'
+        current.progress.note = '等待 30 秒后检测到主对话仍在运行，已跳过本次自动续跑'
+        this.persistProgress(runId)
+        this.watchIdle(runId)
+        return
+      }
+      if (current.error) {
+        this.scheduleRetry(runId, current.error)
+        return
+      }
+      if (this.isRunComplete(current)) {
+        this.finish(runId)
         return
       }
       current.retries = next
@@ -1298,6 +1401,8 @@ export class AuditRunner {
     entry.cancelRequested = false
     entry.error = null
     entry.retries = 0
+    // 让暂停前可能仍在“续跑确认”中的旧回调失效。
+    entry.retrySeq = (entry.retrySeq ?? 0) + 1
     entry.idleWaiting = false
     entry.quietChecked = false
     // A pause normally waits for this before finishing; drop any stale handle.
@@ -1606,6 +1711,20 @@ export class AuditRunner {
         this.persistProgress(runId)
         // `whenIdle` resolves for failed turns too; idle handling decides
         // whether to auto-continue or fail the run.
+      } else if (entry.retryTimer || entry.progress.retry) {
+        // 主对话已经开启并正常结束了一轮，说明失败状态已被宿主恢复。
+        // 尚未发送的续跑指令必须作废，否则会排队并造成重复审计。
+        // 递增 retrySeq 同时让“已到点、正在等空闲”的旧回调失效。
+        if (entry.retryTimer) {
+          clearTimeout(entry.retryTimer)
+          entry.retryTimer = null
+        }
+        entry.retrySeq = (entry.retrySeq ?? 0) + 1
+        entry.error = null
+        entry.progress.retry = null
+        entry.progress.stage = '继续审计'
+        entry.progress.note = '主对话已恢复，已取消过期的自动续跑'
+        this.persistProgress(runId)
       }
     }
   }
