@@ -133,6 +133,9 @@ export class AuditRunner {
       // 每次安排续跑都递增；旧定时器到点后发现序号变化就不再发送，
       // 避免重复排期或已被新轮次覆盖的过期消息进入输入队列。
       retrySeq: 0,
+      // 自动重试次数已用尽：不再排期或提醒，等待主对话与子 agent 全部
+      // 失败/结束后统一做未完成检查收尾。
+      retryExhausted: false,
       finishTimer: null,
       nudges: 0,
       summaryNudges: 0,
@@ -183,6 +186,32 @@ export class AuditRunner {
             await presets.mount(agentCtx)
           }
         : undefined,
+    }
+  }
+
+  /**
+   * Find a live agent that already owns the given session. Used after a plugin
+   * reload when `retained` is empty but the host still holds the conversation
+   * (for example because it is open in the DSH chat page).
+   */
+  adoptLiveAgent(agents, sessionId) {
+    if (!agents) return null
+    const matches = agent => {
+      if (!agent) return false
+      const id = agent.session?.id ?? agent.id
+      return id === sessionId
+    }
+    try {
+      const direct = agents.get?.(sessionId)
+      const candidate = direct?.agent ?? direct
+      if (matches(candidate)) return candidate
+    } catch {
+      // fall through to the registry listing
+    }
+    try {
+      return (agents.list?.() ?? []).find(matches) ?? null
+    } catch {
+      return null
     }
   }
 
@@ -254,7 +283,13 @@ export class AuditRunner {
     entry.settleAgain = false
     const done = () => {
       const current = this.active.get(runId)
-      if (!current) return
+      if (!current) {
+        // 运行可能在 settle 期间被暂停/收尾：清掉占用标记，避免恢复后
+        // handleIdle 一直认为上一次 settle 还没结束而永久跳过。
+        entry.settling = false
+        entry.settleAgain = false
+        return
+      }
       current.settling = false
       if (current.settleAgain) {
         current.settleAgain = false
@@ -274,6 +309,16 @@ export class AuditRunner {
     if (entry.cancelRequested) {
       await this.settleStopChildren(entry)
       this.finish(runId, { cancelled: true })
+      return
+    }
+    // 自动重试次数已用尽：不再发新提醒，先等主对话与子 agent 全部失败或
+    // 结束，再触发未完成检查收尾。
+    if (entry.retryExhausted) {
+      if (entry.error) this.cancelChildren(entry)
+      await this.settleRetriesExhausted(runId, entry, {
+        interrupted: !entry.error,
+        error: entry.error,
+      })
       return
     }
     // A failed parent turn cannot drive its children any further. Stop them
@@ -332,7 +377,9 @@ export class AuditRunner {
     // so the user can continue from the same session.
     if (!this.isRunComplete(entry)) {
       if (this.nudgeSummary(runId, entry)) return
-      this.finish(runId, { interrupted: true })
+      // 未提交总结属于意外中断，同样按配置自动继续；次数用尽后才真正
+      // 落为「意外中断」等待人工处理。
+      this.scheduleRetry(runId, '主对话已结束但未提交审计总结', { interrupted: true })
       return
     }
     this.finish(runId)
@@ -461,7 +508,8 @@ export class AuditRunner {
       entry.progress.note = `主对话未继续创建子 agent：${remaining.join('、')}`
       this.syncTypes(entry)
       this.persistProgress(runId)
-      this.finish(runId, { interrupted: true })
+      // 先按配置自动继续；次数用尽后才会保留「意外中断」。
+      this.scheduleRetry(runId, `主对话未继续创建子 agent：${remaining.join('、')}`, { interrupted: true })
       return true
     }
     entry.nudges = (entry.nudges ?? 0) + 1
@@ -1015,9 +1063,10 @@ export class AuditRunner {
    * and send a "continue" message after the configured delay, up to the
    * configured number of recoveries; only then mark the run as failed.
    */
-  scheduleRetry(runId, error) {
+  scheduleRetry(runId, error, { interrupted = false } = {}) {
     const entry = this.active.get(runId)
     if (!entry) return
+    const label = interrupted ? '自动继续' : '自动续跑'
     // 同一运行只保留一个续跑定时器；重复排期时旧定时器必须作废。
     if (entry.retryTimer) {
       clearTimeout(entry.retryTimer)
@@ -1034,7 +1083,13 @@ export class AuditRunner {
     entry.quietChecked = false
     const limit = RetryCount(this.store.getSetting('llmRetryCount', this.config.llmRetryCount ?? 3))
     if (entry.retries >= limit) {
-      this.finish(runId, { error })
+      // 次数用尽后不再立即收尾：先确认主对话与子 agent 都已失败或结束，
+      // 仍未完成才进入「意外中断」的未完成检查收尾。
+      entry.retryExhausted = true
+      this.settleRetriesExhausted(runId, entry, {
+        interrupted,
+        error: interrupted ? undefined : error,
+      }).catch(() => {})
       return
     }
     const delay = RetryMinutes(
@@ -1043,9 +1098,9 @@ export class AuditRunner {
     const next = entry.retries + 1
     entry.error = null
     const retryAt = new Date(Date.now() + delay * 60_000).toISOString()
-    entry.progress.stage = '等待续跑'
-    entry.progress.note = `${delay > 0 ? `${delay} 分钟后` : '立即'}自动续跑（第 ${next}/${limit} 次）：${clip(error, 160)}`
-    entry.progress.retry = { attempt: next, limit, at: retryAt, reason: clip(error, 200) }
+    entry.progress.stage = interrupted ? '等待自动继续' : '等待续跑'
+    entry.progress.note = `${delay > 0 ? `${delay} 分钟后` : '立即'}${label}（第 ${next}/${limit} 次）：${clip(error, 160)}`
+    entry.progress.retry = { attempt: next, limit, at: retryAt, reason: clip(error, 200), interrupted }
     entry.progress.percent = Math.max(entry.progress.percent ?? 0, 10)
     this.persistProgress(runId)
     entry.retryTimer = setTimeout(async () => {
@@ -1077,8 +1132,8 @@ export class AuditRunner {
       }
       // 30 秒静默确认：宿主恢复轮次可能启动较慢，确认窗口内没有新的
       // 轮次或错误后才真正投递，避免消息被排进待发送队列。
-      current.progress.stage = '续跑确认'
-      current.progress.note = '等待 30 秒，确认主对话没有自行续跑'
+      current.progress.stage = interrupted ? '继续确认' : '续跑确认'
+      current.progress.note = `等待 30 秒，确认主对话没有自行${interrupted ? '继续' : '续跑'}`
       this.persistProgress(runId)
       await new Promise(resolve => {
         const timer = setTimeout(resolve, this.retryConfirmMs())
@@ -1127,13 +1182,13 @@ export class AuditRunner {
       current.error = null
       current.progress.retry = null
       current.progress.stage = '继续审计'
-      current.progress.note = `自动续跑第 ${next}/${limit} 次（上次失败：${clip(error, 120)}）`
+      current.progress.note = `${label}第 ${next}/${limit} 次（上次原因：${clip(error, 120)}）`
       this.persistProgress(runId)
       try {
         current.handle.agent.followup(current.createUserMessage({
           content: [{
             type: 'text',
-            text: this.retryMessage(runId, current),
+            text: this.retryMessage(runId, current, { interrupted }),
           }],
           source: { kind: 'user' },
         }))
@@ -1148,13 +1203,56 @@ export class AuditRunner {
   }
 
   /**
+   * 自动重试次数用尽后的收尾判定：只有主对话和全部子 agent 都失败或结束，
+   * 且审计仍未完成时，才触发未完成检查并落为「意外中断」；期间若已提交
+   * 总结则按正常完成处理。
+   */
+  async settleRetriesExhausted(runId, entry, { interrupted = false, error } = {}) {
+    if (this.active.get(runId) !== entry) return
+    if (entry.pauseRequested || entry.cancelRequested) {
+      this.finish(runId, entry.pauseRequested ? { paused: true } : { cancelled: true })
+      return
+    }
+    entry.progress.retry = null
+    // 子 agent 仍在运行时不收尾，等它们全部失败或结束再重新判定。
+    if (entry.monitorChildren || entry.children?.size) {
+      await this.refreshChildren(runId)
+      if (this.active.get(runId) !== entry) return
+      if (this.hasPendingChildren(entry)) {
+        entry.idleWaiting = true
+        entry.quietChecked = false
+        entry.progress.stage = '等待子 agent 收尾'
+        entry.progress.note = this.pendingChildrenNote(entry)
+        this.persistProgress(runId)
+        this.startChildPoll(runId)
+        return
+      }
+    }
+    // 等待期间主对话可能被宿主恢复并正常结束了一轮（已清除重试耗尽
+    // 状态），或又重新开始运行；这两种情况都不能按未完成收尾。
+    if (!entry.retryExhausted) return
+    if (!(await this.agentIdleNow(entry))) {
+      this.watchIdle(runId)
+      return
+    }
+    if (this.active.get(runId) !== entry) return
+    if (!entry.retryExhausted || entry.pauseRequested || entry.cancelRequested) return
+    // 主对话与子 agent 都已结束：期间提交了总结按完成收尾，否则做未完成检查。
+    this.finish(runId, this.isRunComplete(entry)
+      ? {}
+      : interrupted ? { interrupted: true } : { error })
+  }
+
+  /**
    * Build the "continue" message after the main conversation failed. In
    * sub-agent mode every unfinished type is re-queued: the restarted main
    * conversation relaunches those sub-agents. Types already reported as
    * failed stay failed and are not retried.
    */
-  retryMessage(runId, entry) {
-    const base = '继续。上一次模型回复失败或中断，请从中断处继续完成审计任务，不要重复已经完成的工作。'
+  retryMessage(runId, entry, { interrupted = false } = {}) {
+    const base = interrupted
+      ? '继续。上一次审计意外中断，请从中断处继续完成剩余审计任务，不要重复已经完成的工作；全部类型完成后必须调用 code_audit_submit_summary 提交审计总结。'
+      : '继续。上一次模型回复失败或中断，请从中断处继续完成审计任务，不要重复已经完成的工作。'
     if (!entry.subagentAudit || !entry.typeStates) return base
     const pending = []
     entry.nudges = 0
@@ -1401,10 +1499,15 @@ export class AuditRunner {
     entry.cancelRequested = false
     entry.error = null
     entry.retries = 0
+    entry.retryExhausted = false
     // 让暂停前可能仍在“续跑确认”中的旧回调失效。
     entry.retrySeq = (entry.retrySeq ?? 0) + 1
     entry.idleWaiting = false
     entry.quietChecked = false
+    // 暂停可能发生在 settle 过程中；恢复时必须清掉旧的占用标记，
+    // 否则后续空闲事件会被误判为“上一次 settle 尚未结束”而一直跳过。
+    entry.settling = false
+    entry.settleAgain = false
     // A pause normally waits for this before finishing; drop any stale handle.
     entry.stopChildren = null
     entry.nudges = 0
@@ -1466,14 +1569,27 @@ export class AuditRunner {
 
     const { createUserMessage, agents, agentOptions, setup } = await this.prepareAgentEnv(task)
     let handle
-    // A finished run keeps its session alive for the sidebar, and that live
-    // agent still owns the session's write handle. Reuse it directly instead of
-    // opening the session a second time (which raises SessionAlreadyOwned).
+    // A finished or interrupted run keeps its session alive for the sidebar,
+    // and that live agent still owns the session's write handle. Reuse it
+    // directly instead of opening the session a second time (which raises
+    // SessionAlreadyOwned).
     const retainedIndex = this.retained.findIndex(item => item.sessionId === run.session_id)
     if (retainedIndex >= 0) {
       const [retained] = this.retained.splice(retainedIndex, 1)
       handle = retained.handle
     } else {
+      // 插件重载后 retained 为空，但宿主可能仍持有该会话的活 Agent（例如
+      // 会话在对话页打开）。优先接管这个活 Agent，避免 resume 撞上写句柄。
+      const live = this.adoptLiveAgent(agents, run.session_id)
+      if (live) {
+        handle = {
+          agent: live,
+          session: live.session ?? { id: run.session_id },
+          dispose: () => live.dispose?.(),
+        }
+      }
+    }
+    if (!handle) {
       if (typeof agents.resume !== 'function') {
         throw new Error('当前 DSH 版本不支持断点继续，请重新运行')
       }
@@ -1711,8 +1827,8 @@ export class AuditRunner {
         this.persistProgress(runId)
         // `whenIdle` resolves for failed turns too; idle handling decides
         // whether to auto-continue or fail the run.
-      } else if (entry.retryTimer || entry.progress.retry) {
-        // 主对话已经开启并正常结束了一轮，说明失败状态已被宿主恢复。
+      } else if (entry.retryTimer || entry.progress.retry || entry.retryExhausted) {
+        // 主对话已经开启并正常结束了一轮，说明失败/中断状态已被宿主恢复。
         // 尚未发送的续跑指令必须作废，否则会排队并造成重复审计。
         // 递增 retrySeq 同时让“已到点、正在等空闲”的旧回调失效。
         if (entry.retryTimer) {
@@ -1720,6 +1836,7 @@ export class AuditRunner {
           entry.retryTimer = null
         }
         entry.retrySeq = (entry.retrySeq ?? 0) + 1
+        entry.retryExhausted = false
         entry.error = null
         entry.progress.retry = null
         entry.progress.stage = '继续审计'
@@ -2064,17 +2181,8 @@ export class AuditRunner {
     }
 
     if (paused) return
-    if (interrupted) {
-      // Release the live agent so the persisted session can be loaded again by
-      // agents.resume() when the user continues from the breakpoint.
-      try {
-        entry.handle.dispose()
-      } catch {
-        // ignore
-      }
-      return
-    }
-    // Keep the conversation in the sidebar instead of disposing the session.
+    // 意外中断也保留活会话：侧边栏继续显示该会话，点击「继续」时可直接复用
+    // 这个句柄，不必再调用 agents.resume()，从而避开写句柄占用冲突。
     this.retainSession(entry, task, run)
   }
 
@@ -2159,7 +2267,14 @@ export class AuditRunner {
     })
     const run = this.store.getRun(runId)
     const task = run ? this.store.getTask(run.task_id) : null
-    if (task) this.store.updateTask(task.id, { status: 'cancelled', next_run_at: null })
+    if (!task) return
+    // 与运行中取消保持一致：定时任务只取消本次运行，保留后续计划。
+    if (task.schedule_type !== 'manual' && task.enabled) {
+      const next = rescheduleAfterRun(task)
+      this.store.updateTask(task.id, { ...next, status: next.next_run_at ? 'scheduled' : 'cancelled' })
+    } else {
+      this.store.updateTask(task.id, { status: 'cancelled', next_run_at: null })
+    }
   }
 
   /**
@@ -2192,6 +2307,19 @@ export class AuditRunner {
 
   /** Dispose every live agent; called on plugin unload. */
   dispose() {
+    // 插件卸载时运行记录会转为中断，任务状态必须同步；否则重载后任务页
+    // 会一直停留在「运行中 / 已暂停」，暂停与取消都无法真正收尾。
+    const markTaskInterrupted = runId => {
+      const run = this.store.getRun(runId)
+      const task = run ? this.store.getTask(run.task_id) : null
+      if (!task) return
+      if (task.schedule_type !== 'manual' && task.enabled) {
+        const next = rescheduleAfterRun(task)
+        this.store.updateTask(task.id, { ...next, status: 'interrupted' })
+      } else {
+        this.store.updateTask(task.id, { status: 'interrupted', next_run_at: null })
+      }
+    }
     for (const [runId, entry] of this.active) {
       if (entry.retryTimer) clearTimeout(entry.retryTimer)
       if (entry.progressTimer) clearTimeout(entry.progressTimer)
@@ -2219,6 +2347,7 @@ export class AuditRunner {
           updatedAt: nowIso(),
         },
       })
+      markTaskInterrupted(runId)
     }
     this.active.clear()
     for (const [runId, entry] of this.paused) {
@@ -2241,6 +2370,7 @@ export class AuditRunner {
           updatedAt: nowIso(),
         },
       })
+      markTaskInterrupted(runId)
     }
     this.paused.clear()
     for (const item of this.retained) {

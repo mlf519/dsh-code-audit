@@ -730,8 +730,8 @@ function renderSettings() {
         <div class="hint">审计不设总时长限制，模型持续回复时任务会一直保持运行并实时更新进度。</div>
         <form id="settings-form" class="form-grid">
           <div class="field"><label>最大并发审计数</label><input type="number" min="1" step="1" name="maxConcurrentRuns" value="${esc(settings.maxConcurrentRuns ?? 1)}"></div>
-          <div class="field"><label>模型回复失败后自动续跑间隔（分钟）</label><input type="number" min="0" max="1440" step="1" name="llmRetryDelayMinutes" value="${esc(settings.llmRetryDelayMinutes ?? 5)}"><div class="hint">回复超时/失败后等待多久自动发送「继续」，0 表示立即，最大 1440（24 小时）。</div></div>
-          <div class="field"><label>自动续跑次数上限</label><input type="number" min="0" max="100" step="1" name="llmRetryCount" value="${esc(settings.llmRetryCount ?? 3)}"><div class="hint">达到次数仍未成功才判定任务失败；0 表示不自动续跑。</div></div>
+          <div class="field"><label>自动继续间隔（分钟）</label><input type="number" min="0" max="1440" step="1" name="llmRetryDelayMinutes" value="${esc(settings.llmRetryDelayMinutes ?? 5)}"><div class="hint">模型回复失败或审计意外中断后等待多久自动发送「继续」，0 表示立即，最大 1440（24 小时）。</div></div>
+          <div class="field"><label>自动继续次数上限</label><input type="number" min="0" max="100" step="1" name="llmRetryCount" value="${esc(settings.llmRetryCount ?? 3)}"><div class="hint">模型失败与意外中断共用该次数；次数用尽后才判定失败或意外中断；0 表示不自动继续。</div></div>
           <div class="field full"><label>子 agent 审计参数</label><div class="hint">并发上限仅在提示词审计任务开启「多子 agent 审计」时生效；无活动超时对提示词多 agent 与 Skill 模式都生效。子 agent 失败由主对话负责重试一次，两次均失败则标记「审计失败」。</div></div>
           <div class="field"><label>子 agent 并发上限</label><input type="number" min="1" max="20" step="1" name="subagentMaxConcurrent" value="${esc(settings.subagentMaxConcurrent ?? 3)}"><div class="hint">单个审计主对话同时运行的前台子 agent 数量，超出的子 agent 排队执行。</div></div>
           <div class="field"><label>子 agent 无活动超时（分钟）</label><input type="number" min="0" max="1440" step="1" name="subagentTimeoutMinutes" value="${esc(settings.subagentTimeoutMinutes ?? 30)}"><div class="hint">子 agent 超过该时长没有任何会话活动会被中断并标记失败，供主对话重试或上报失败；0 表示不启用。</div></div>
