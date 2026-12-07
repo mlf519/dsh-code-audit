@@ -1003,6 +1003,7 @@ async function openTaskModal(task) {
   const auditMode = task?.audit_mode === 'skill' ? 'skill' : 'prompts'
   const skills = state.data.skills
   const subagentAudit = task?.subagent_audit === true
+  const conciseOutput = task?.concise_output !== false
   const currentSkillId = task?.skill_id ?? ''
   const enabledSkills = skills.filter(skill => skill.enabled)
   const currentSkillAvailable = enabledSkills.some(skill => skill.id === currentSkillId)
@@ -1074,6 +1075,15 @@ async function openTaskModal(task) {
         </select>
         <div class="hint">Agent 会严格按该 Skill 的规定执行审计（含 Skill 要求的报告与文件产出），本插件只附加进度上报、漏洞记录与报告导出。</div>
       </div>
+      <div class="field full">
+        <label>精简思考输出</label>
+        <button type="button" class="switch" data-concise-switch data-on="${conciseOutput ? '1' : '0'}" aria-pressed="${conciseOutput}">
+          <span class="switch-knob"></span>
+          <span class="switch-text switch-left">开启</span>
+          <span class="switch-text switch-right">关闭</span>
+        </button>
+        <div class="hint">默认开启：要求主对话和子 agent 只输出必要结论，不复述代码和工具结果，长内容写入文件。关闭后按原提示词完整输出。</div>
+      </div>
       <div class="field"><label>调度方式</label><select name="schedule_type">
         ${Object.entries(LABELS.schedule).map(([value, label]) => `<option value="${value}" ${scheduleType === value ? 'selected' : ''}>${label}</option>`).join('')}
       </select></div>
@@ -1142,6 +1152,13 @@ async function openTaskModal(task) {
       subagentSwitch.setAttribute('aria-pressed', String(next))
     })
 
+    const conciseSwitch = modal.querySelector('[data-concise-switch]')
+    conciseSwitch?.addEventListener('click', () => {
+      const next = conciseSwitch.dataset.on !== '1'
+      conciseSwitch.dataset.on = next ? '1' : '0'
+      conciseSwitch.setAttribute('aria-pressed', String(next))
+    })
+
     const repoInput = form.querySelector('[name="repo_path"]')
     const providerSelect = form.querySelector('#task-provider')
     const modelSelect = form.querySelector('#task-model')
@@ -1177,6 +1194,7 @@ async function openTaskModal(task) {
         skill_id: mode === 'skill' ? skillId : '',
         prompt_ids: promptIds,
         subagent_audit: mode === 'prompts' && form.querySelector('[data-subagent-switch]')?.dataset.on === '1',
+        concise_output: form.querySelector('[data-concise-switch]')?.dataset.on === '1',
         schedule_type: scheduleType,
         enabled: data.get('enabled') === 'on',
         provider: String(data.get('provider') ?? ''),

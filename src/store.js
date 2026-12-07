@@ -117,6 +117,7 @@ export class AuditStore {
     this.ensureColumn('tasks', 'audit_mode', "TEXT NOT NULL DEFAULT 'prompts'")
     this.ensureColumn('tasks', 'skill_id', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('tasks', 'subagent_audit', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('tasks', 'concise_output', 'INTEGER NOT NULL DEFAULT 1')
     this.ensureColumn('skills', 'skill_md', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('skills', 'references_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('skills', 'manifest_json', "TEXT NOT NULL DEFAULT '{}'")
@@ -352,9 +353,9 @@ export class AuditStore {
     const id = newId('t')
     this.db.prepare(
       `INSERT INTO tasks (id, name, repo_path, description, prompt_ids, audit_mode, skill_id, subagent_audit,
-        status, schedule_type, schedule_at, schedule_cron, interval_minutes, next_run_at, enabled, provider, model,
-        created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        concise_output, status, schedule_type, schedule_at, schedule_cron, interval_minutes, next_run_at, enabled,
+        provider, model, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.name,
@@ -364,6 +365,7 @@ export class AuditStore {
       input.audit_mode === 'skill' ? 'skill' : 'prompts',
       input.skill_id ?? '',
       input.subagent_audit ? 1 : 0,
+      input.concise_output === false ? 0 : 1,
       input.status ?? 'draft',
       input.schedule_type ?? 'manual',
       input.schedule_at ?? null,
@@ -385,8 +387,8 @@ export class AuditStore {
     const next = { ...current, ...patch }
     this.db.prepare(
       `UPDATE tasks SET name = ?, repo_path = ?, description = ?, prompt_ids = ?, audit_mode = ?, skill_id = ?,
-        subagent_audit = ?, status = ?, schedule_type = ?, schedule_at = ?, schedule_cron = ?, interval_minutes = ?,
-        next_run_at = ?, enabled = ?, provider = ?, model = ?, updated_at = ?, last_run_at = ?
+        subagent_audit = ?, concise_output = ?, status = ?, schedule_type = ?, schedule_at = ?, schedule_cron = ?,
+        interval_minutes = ?, next_run_at = ?, enabled = ?, provider = ?, model = ?, updated_at = ?, last_run_at = ?
        WHERE id = ?`,
     ).run(
       next.name,
@@ -396,6 +398,7 @@ export class AuditStore {
       next.audit_mode === 'skill' ? 'skill' : 'prompts',
       next.skill_id ?? '',
       next.subagent_audit ? 1 : 0,
+      next.concise_output === false ? 0 : 1,
       next.status ?? 'draft',
       next.schedule_type ?? 'manual',
       next.schedule_at ?? null,
@@ -681,6 +684,7 @@ export class AuditStore {
       audit_mode: row.audit_mode === 'skill' ? 'skill' : 'prompts',
       skill_id: row.skill_id ?? '',
       subagent_audit: Boolean(row.subagent_audit),
+      concise_output: Boolean(row.concise_output ?? 1),
       status: row.status,
       schedule_type: row.schedule_type,
       schedule_at: row.schedule_at,

@@ -13,6 +13,23 @@ const normalizePromptName = value => String(value ?? '')
   .replace(/[（）()【】[\]：:·、,，.。\-_/]/g, '')
   .toLowerCase()
 
+/** 精简输出纪律：避免把单轮输出预算耗在复述和过程描述上。 */
+const CONCISE_OUTPUT_RULES = `# 输出纪律（必须遵守）
+- 每次回复只输出当前步骤的必要结论，保持简短；不要复述需求、计划、已完成的检查或工具输出。
+- 禁止在回复中粘贴大段源码、文件内容或命令输出；引用代码时只给相对路径、行号和必要的最多 20 行片段。
+- 调用工具前最多用一句话说明目的，不要展开推导过程或逐条解释思路。
+- 分析结论用要点列表；没有新发现时一句话说明即可。
+- 报告、清单、PoC 等长内容写入文件或通过 \`code_audit_*\` 工具提交，不要整段粘贴到对话。
+- 每轮只推进一个明确步骤，完成即结束，不要一次性输出全部计划或全部审计结果。`
+
+/** Skill 模式同样保持简短，但 Skill 要求的文件产出不能省略。 */
+const SKILL_CONCISE_OUTPUT_RULES = `# 输出纪律（在不违反 Skill 要求的前提下）
+- Skill 要求的文件产出照常写入文件；对话中只做简短的进度和结论汇报。
+- 每次回复只输出当前步骤的必要结论，不要复述 Skill 规定、文件内容或工具输出。
+- 禁止在回复中粘贴大段源码；引用代码时只给相对路径、行号和必要的最多 20 行片段。
+- 调用工具前最多用一句话说明目的，不要展开推导过程。
+- 没有新发现时一句话说明即可；每轮只推进一个明确步骤，完成即结束。`
+
 /** Drives audit runs by creating isolated DSH agent sessions. */
 export class AuditRunner {
   constructor({ ctx, store, dataDir, config = {}, resolveDefaultModel }) {
@@ -120,6 +137,7 @@ export class AuditRunner {
     typeStates = null,
     createUserMessage,
     summary = '',
+    conciseOutput = true,
   }) {
     return {
       handle,
@@ -127,6 +145,7 @@ export class AuditRunner {
       sessionId,
       assistantText: '',
       summary,
+      conciseOutput,
       cancelRequested: false,
       pauseRequested: false,
       retryTimer: null,
@@ -464,7 +483,7 @@ export class AuditRunner {
       entry.handle.agent.followup(entry.createUserMessage({
         content: [{
           type: 'text',
-          text: '审计尚未完成收尾：请检查是否还有未审计的类型或未完成的 Skill 步骤；全部完成后必须调用 code_audit_submit_summary 提交本次审计总结，不要直接结束。',
+          text: `审计尚未完成收尾：请检查是否还有未审计的类型或未完成的 Skill 步骤；全部完成后必须调用 code_audit_submit_summary 提交本次审计总结，不要直接结束。${entry.conciseOutput ? ' 回复保持简短，只说明结论和下一步。' : ''}`,
         }],
         source: { kind: 'user' },
       }))
@@ -521,7 +540,7 @@ export class AuditRunner {
       entry.handle.agent.followup(entry.createUserMessage({
         content: [{
           type: 'text',
-          text: `继续审计：以下漏洞类型尚未完成：${remaining.join('、')}。请立即按并发上限 ${limit} 创建这些类型的子 agent（不要重复已完成的类型），全部结束后再调用 code_audit_submit_summary。`,
+          text: `继续审计：以下漏洞类型尚未完成：${remaining.join('、')}。请立即按并发上限 ${limit} 创建这些类型的子 agent（不要重复已完成的类型），全部结束后再调用 code_audit_submit_summary。${entry.conciseOutput ? ' 回复保持简短，不要复述代码或工具结果。' : ''}`,
         }],
         source: { kind: 'user' },
       }))
@@ -1253,7 +1272,10 @@ export class AuditRunner {
     const base = interrupted
       ? '继续。上一次审计意外中断，请从中断处继续完成剩余审计任务，不要重复已经完成的工作；全部类型完成后必须调用 code_audit_submit_summary 提交审计总结。'
       : '继续。上一次模型回复失败或中断，请从中断处继续完成审计任务，不要重复已经完成的工作。'
-    if (!entry.subagentAudit || !entry.typeStates) return base
+    const concise = entry.conciseOutput
+      ? '\n\n回复保持简短：不要复述代码或工具结果，只汇报当前进度和下一步，长内容写入文件。'
+      : ''
+    if (!entry.subagentAudit || !entry.typeStates) return `${base}${concise}`
     const pending = []
     entry.nudges = 0
     for (const [name, type] of entry.typeStates) {
@@ -1264,10 +1286,10 @@ export class AuditRunner {
     }
     this.syncTypes(entry)
     this.persistProgress(runId)
-    if (pending.length === 0) return base
+    if (pending.length === 0) return `${base}${concise}`
     return `${base}
 
-主对话已重启，请重新为以下所有未完成类型创建前台子 agent 继续审计：${pending.join('、')}。已标记「审计失败」的类型不再重试。`
+主对话已重启，请重新为以下所有未完成类型创建前台子 agent 继续审计：${pending.join('、')}。已标记「审计失败」的类型不再重试。${concise}`
   }
 
 
@@ -1358,6 +1380,7 @@ export class AuditRunner {
         typeStates: subagentAudit
           ? new Map(unitNames.map(name => [name, { name, status: 'pending', final: false, note: '' }]))
           : null,
+        conciseOutput: task.concise_output !== false,
         progress: {
           percent: 5,
           stage: '初始化',
@@ -1649,6 +1672,7 @@ export class AuditRunner {
             note: type.note ?? '',
           }]))
         : null,
+      conciseOutput: task.concise_output !== false,
       progress,
     })
     this.active.set(runId, entry)
@@ -1663,9 +1687,12 @@ export class AuditRunner {
     const skillHint = entry.auditMode === 'skill'
       ? '请检查是否还有未完成的子 agent 工作；如有，请重新创建子 agent 执行。'
       : ''
+    const conciseHint = task.concise_output !== false
+      ? '\n回复保持简短：不要复述代码或工具结果，只汇报当前进度和下一步，长内容写入文件。'
+      : ''
     const resumeText = `继续。${reason}请先核对已经完成的部分，再从断点继续，不要重复已完成的工作。${
       remaining.length ? `以下类型尚未完成，请为它们重新创建子 agent：${remaining.join('、')}。` : skillHint
-    }全部完成后必须调用 code_audit_submit_summary 提交本次审计总结。`
+    }全部完成后必须调用 code_audit_submit_summary 提交本次审计总结。${conciseHint}`
     try {
       handle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: resumeText }],
@@ -2456,12 +2483,13 @@ export function buildAuditPrompt(task, prompts, options = {}) {
   const subagentAudit = Boolean(options.subagentAudit)
   const config = options.subagentConfig ?? {}
   const limit = Number(config.maxConcurrent) || 3
+  const conciseOutput = task.concise_output !== false
   const progressSection = subagentAudit
     ? `# 子 agent 分工（必须遵守）
 - 本次开启多子 agent 审计：每个漏洞类型单独创建 1 个子 agent 审计，不要由主对话自己逐个类型审计。
 - 使用 DSH 的 \`dsh-tool-subagent\` 工具以**前台**方式创建子 agent（不要使用 run_in_background / continuable 等后台模式），主对话保持运行并等待其返回。
 - 并发上限 ${limit}：同一时间最多同时运行 ${limit} 个子 agent；超出的类型排队。每批子 agent 返回后必须立即创建下一批，直到所有类型都创建过，不要提前结束或提交总结。
-- 每个子 agent 的指令必须写明：只审计指定的那一种漏洞类型、只读访问代码、使用相对路径、返回「发现的问题列表 + 审计结论」，并且**不得调用 code_audit_* 插件工具**（所有上报由主对话统一完成）。
+- 每个子 agent 的指令必须写明：只审计指定的那一种漏洞类型、只读访问代码、使用相对路径、返回「发现的问题列表 + 审计结论」，并且**不得调用 code_audit_* 插件工具**（所有上报由主对话统一完成）。${conciseOutput ? '\n- 精简输出已开启：要求每个子 agent 只回传简短的问题列表和结论，不要回传文件全文或大段代码。' : ''}
 - 主对话负责统一上报：创建子 agent 前调用 \`code_audit_report_progress\`，prompt_name 为该类型名称，status 为 started；子 agent 成功返回后再次调用，status 为 done。
 - 子 agent 失败重试由主对话负责：某个类型的子 agent 失败后，立即重新创建该类型的子 agent 重试一次，不要重试其他已完成的类型。
 - 同一类型两次子 agent 均失败时，调用 \`code_audit_report_progress\` 上报该类型 status 为 failed，note 用一句话说明失败原因；该类型在审计报告中会被标记为「审计失败」，不要再次重试。
@@ -2487,7 +2515,7 @@ export function buildAuditPrompt(task, prompts, options = {}) {
 - 所有文件路径使用相对审计目录的路径，禁止使用绝对路径。
 - 只报告有明确代码证据的问题；不确定、无法定位到具体代码的猜测不要上报。
 
-# 本次启用的漏洞审计提示词
+${conciseOutput ? `${CONCISE_OUTPUT_RULES}\n\n` : ''}# 本次启用的漏洞审计提示词
 ${sections.join('\n\n')}
 
 ${progressSection}
@@ -2513,6 +2541,7 @@ ${progressSection}
 /** Compose the audit instruction for a task driven by a code audit Skill. */
 export function buildSkillAuditPrompt(task, skill, mirror = null) {
   const native = Boolean(mirror?.name)
+  const conciseOutput = task.concise_output !== false
   const skillSection = native
     ? `# Skill 调用（必须遵守）
 本次任务使用 DSH 原生 Skill：/${mirror.name}
@@ -2544,7 +2573,7 @@ ${skillSection}
 - 所有文件路径使用相对审计目录的路径，禁止使用绝对路径。
 - 只报告有明确代码证据的问题；不确定、无法定位到具体代码的猜测不要上报。
 
-# 进度上报（附加能力，不影响 Skill 流程）
+${conciseOutput ? `${SKILL_CONCISE_OUTPUT_RULES}\n\n` : ''}# 进度上报（附加能力，不影响 Skill 流程）
 - 按 Skill 规定的流程审计；在不打断 Skill 步骤的前提下，开始前调用工具 \`code_audit_report_progress\`，参数 prompt_name 为 "${skill.name}"，status 为 started。
 - 审计完成后再次调用，status 为 done，note 用一句话说明结果，例如"已检查 18 个文件，发现 2 个问题"。
 
