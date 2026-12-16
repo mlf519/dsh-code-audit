@@ -86,7 +86,8 @@ export function syncSkillToDsh(skill, { root = defaultDshSkillsRoot(), log = () 
     for (const file of files) {
       const targetPath = join(dir, file.path)
       mkdirSync(dirname(targetPath), { recursive: true })
-      writeFileSync(targetPath, file.content, 'utf8')
+      if (file.encoding === 'base64') writeFileSync(targetPath, Buffer.from(file.content, 'base64'))
+      else writeFileSync(targetPath, file.content, 'utf8')
     }
     writeFileSync(join(dir, MARKER_FILE), JSON.stringify({
       plugin: PLUGIN_ID,

@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { BUILTIN_PROMPTS } from './prompts.js'
+import { BUILTIN_PROMPTS, BUILTIN_PROMPTS_REV } from './prompts.js'
 import { newId, nowIso, parseJson } from './util.js'
 
 /** SQLite-backed store for tasks, runs, findings, prompts and settings. */
@@ -27,6 +27,7 @@ export class AuditStore {
         content TEXT NOT NULL DEFAULT '',
         builtin INTEGER NOT NULL DEFAULT 0,
         enabled INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -121,6 +122,7 @@ export class AuditStore {
     this.ensureColumn('skills', 'skill_md', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('skills', 'references_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('skills', 'manifest_json', "TEXT NOT NULL DEFAULT '{}'")
+    this.ensureColumn('prompts', 'sort_order', 'INTEGER NOT NULL DEFAULT 0')
   }
 
   /** Add a column to an existing table when an older database lacks it. */
@@ -140,32 +142,81 @@ export class AuditStore {
 
   // ---------------------------------------------------------------- prompts
 
+  /**
+   * Seed built-in prompts and keep their order in sync with the definition list.
+   *
+   * Existing databases may predate sort_order, or still carry the merged
+   * "文件上传与 XXE" prompt. Both are migrated in place so task selections and
+   * finding references keep pointing at a valid row.
+   */
   seedBuiltinPrompts() {
-    const existing = new Set(this.db.prepare('SELECT name FROM prompts').all().map(row => row.name))
+    const stamp = nowIso()
+    this.renameLegacyPrompt('文件上传与 XXE', '文件上传')
+
+    const rows = this.db.prepare('SELECT id, name, sort_order FROM prompts').all()
+    const byName = new Map(rows.map(row => [row.name, row]))
     const insert = this.db.prepare(
-      `INSERT INTO prompts (id, name, category, default_severity, content, builtin, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?)`,
+      `INSERT INTO prompts (id, name, category, default_severity, content, builtin, enabled, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`,
+    )
+    const setOrder = this.db.prepare('UPDATE prompts SET sort_order = ? WHERE id = ?')
+    const taken = this.db.prepare('SELECT id FROM prompts WHERE sort_order = ? LIMIT 1')
+    const shiftOrder = this.db.prepare('UPDATE prompts SET sort_order = sort_order + 10 WHERE sort_order >= ?')
+    // 内置提示词按定义顺序占位，编号间隔 10，便于后续插入时留出空隙。
+    BUILTIN_PROMPTS.forEach((prompt, index) => {
+      const position = (index + 1) * 10
+      const existing = byName.get(prompt.name)
+      if (existing) {
+        if (!Number(existing.sort_order)) setOrder.run(position, existing.id)
+        return
+      }
+      // 位置已被占用（例如旧库的自定义提示词）时整体后移，避免排序冲突。
+      if (taken.get(position)) shiftOrder.run(position)
+      insert.run(newId('p'), prompt.name, prompt.category, prompt.default_severity, prompt.content, position, stamp, stamp)
+    })
+
+    // 自定义提示词与旧库遗留的空排序，按创建时间补到末尾。
+    const remaining = this.db
+      .prepare('SELECT id FROM prompts WHERE sort_order = 0 ORDER BY created_at, name')
+      .all()
+    if (remaining.length) {
+      const max = Number(this.db.prepare('SELECT MAX(sort_order) AS value FROM prompts').get()?.value ?? 0)
+      remaining.forEach((row, index) => setOrder.run(max + (index + 1) * 10, row.id))
+    }
+
+    this.refreshBuiltinPromptContent()
+  }
+
+  /** 旧版本合并的内置提示词改名，保留 id 与任务勾选关系。 */
+  renameLegacyPrompt(legacyName, newName) {
+    const legacy = this.db.prepare('SELECT id FROM prompts WHERE name = ? AND builtin = 1').get(legacyName)
+    if (!legacy) return
+    const occupied = this.db.prepare('SELECT id FROM prompts WHERE name = ?').get(newName)
+    if (occupied) return
+    this.db.prepare('UPDATE prompts SET name = ?, updated_at = ? WHERE id = ?').run(newName, nowIso(), legacy.id)
+  }
+
+  /**
+   * 内置提示词正文升级：仅在版本号递增时覆盖，且保留用户的启用状态；
+   * 用户自建的提示词完全不受影响。
+   */
+  refreshBuiltinPromptContent() {
+    const storedRev = Number(this.getSetting('builtinPromptsRev', 0)) || 0
+    if (storedRev >= BUILTIN_PROMPTS_REV) return
+    const update = this.db.prepare(
+      'UPDATE prompts SET category = ?, default_severity = ?, content = ?, updated_at = ? WHERE name = ? AND builtin = 1',
     )
     const stamp = nowIso()
     for (const prompt of BUILTIN_PROMPTS) {
-      if (existing.has(prompt.name)) continue
-      insert.run(
-        newId('p'),
-        prompt.name,
-        prompt.category,
-        prompt.default_severity,
-        prompt.content,
-        stamp,
-        stamp,
-      )
+      update.run(prompt.category, prompt.default_severity, prompt.content, stamp, prompt.name)
     }
+    this.setSetting('builtinPromptsRev', BUILTIN_PROMPTS_REV)
   }
 
   listPrompts({ enabledOnly = false } = {}) {
-    const sql = enabledOnly
-      ? 'SELECT * FROM prompts WHERE enabled = 1 ORDER BY builtin DESC, name'
-      : 'SELECT * FROM prompts ORDER BY builtin DESC, name'
-    return this.db.prepare(sql).all().map(row => this.mapPrompt(row))
+    const where = enabledOnly ? ' WHERE enabled = 1' : ''
+    return this.db.prepare(`SELECT * FROM prompts${where} ORDER BY sort_order, created_at`).all()
+      .map(row => this.mapPrompt(row))
   }
 
   getPrompt(id) {
@@ -181,9 +232,10 @@ export class AuditStore {
   createPrompt(input) {
     const stamp = nowIso()
     const id = newId('p')
+    const max = Number(this.db.prepare('SELECT MAX(sort_order) AS value FROM prompts').get()?.value ?? 0)
     this.db.prepare(
-      `INSERT INTO prompts (id, name, category, default_severity, content, builtin, enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO prompts (id, name, category, default_severity, content, builtin, enabled, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.name,
@@ -192,10 +244,24 @@ export class AuditStore {
       input.content ?? '',
       input.builtin ? 1 : 0,
       input.enabled === false ? 0 : 1,
+      max + 10,
       stamp,
       stamp,
     )
     return this.getPrompt(id)
+  }
+
+  /** 按给定 id 顺序重排提示词；未出现在列表中的提示词按原顺序排在其后。 */
+  reorderPrompts(ids) {
+    const current = this.db.prepare('SELECT id FROM prompts ORDER BY sort_order, created_at').all().map(row => row.id)
+    const ordered = [...new Set(ids.filter(id => current.includes(id)))]
+    for (const id of current) {
+      if (!ordered.includes(id)) ordered.push(id)
+    }
+    const update = this.db.prepare('UPDATE prompts SET sort_order = ?, updated_at = ? WHERE id = ?')
+    const stamp = nowIso()
+    ordered.forEach((id, index) => update.run((index + 1) * 10, stamp, id))
+    return this.listPrompts()
   }
 
   updatePrompt(id, patch) {
@@ -316,25 +382,6 @@ export class AuditStore {
   deleteSkill(id) {
     const result = this.db.prepare('DELETE FROM skills WHERE id = ?').run(id)
     return result.changes > 0
-  }
-
-  /** Insert or update a skill by name; used by file and backup imports. */
-  upsertSkillByName(input) {
-    const existing = this.getSkillByName(input.name)
-    if (existing) {
-      this.updateSkill(existing.id, {
-        category: input.category ?? existing.category,
-        description: input.description ?? existing.description,
-        content: input.content ?? existing.content,
-        report_guide: input.report_guide ?? existing.report_guide,
-        skill_md: input.skill_md ?? existing.skill_md,
-        references: input.references ?? existing.references,
-        manifest: input.manifest ?? existing.manifest,
-        enabled: input.enabled === undefined ? existing.enabled : input.enabled,
-      })
-      return { skill: this.getSkill(existing.id), created: false }
-    }
-    return { skill: this.createSkill({ ...input, builtin: false }), created: true }
   }
 
   // ------------------------------------------------------------------ tasks
@@ -651,6 +698,7 @@ export class AuditStore {
       content: row.content,
       builtin: Boolean(row.builtin),
       enabled: Boolean(row.enabled),
+      sort_order: Number(row.sort_order ?? 0),
       created_at: row.created_at,
       updated_at: row.updated_at,
     }

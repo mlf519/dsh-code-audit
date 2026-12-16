@@ -24,6 +24,8 @@ const state = {
   sessionCount: 0,
   sessionView: 'active',
   selectedSessions: new Set(),
+  // 拖拽排序期间禁用轮询重渲染，避免打断拖拽。
+  promptDragging: false,
   // taskId -> 'pause' | 'cancel'，请求已发出但任务状态尚未更新的等待态。
   taskOps: {},
 }
@@ -151,7 +153,12 @@ async function api(path, options = {}) {
   } catch {
     payload = {}
   }
-  if (!response.ok) throw new Error(payload.error || `请求失败（${response.status}）`)
+  if (!response.ok) {
+    const error = new Error(payload.error || `请求失败（${response.status}）`)
+    error.status = response.status
+    error.payload = payload
+    throw error
+  }
   return payload
 }
 
@@ -524,9 +531,9 @@ function renderFindings() {
 }
 
 function renderPrompts() {
-  const cards = state.data.prompts.map(prompt => `<div class="prompt-card">
+  const cards = state.data.prompts.map(prompt => `<div class="prompt-card" data-prompt-card="${prompt.id}">
     <header>
-      <h3>${esc(prompt.name)}</h3>
+      <h3><span class="drag-handle" draggable="true" data-prompt-drag="${prompt.id}" title="拖动调整顺序">⋮⋮</span>${esc(prompt.name)}</h3>
       <div>${badge('info', prompt.enabled ? '启用' : '禁用', prompt.enabled ? 'verified' : 'ignored')}</div>
     </header>
     <div class="meta">
@@ -544,14 +551,14 @@ function renderPrompts() {
 
   return `
     <div class="panel-head">
-      <div><h2>漏洞审计提示词</h2><div class="sub">提示词决定审计范围与判定标准。新建任务时只审计被选中的提示词。</div></div>
+      <div><h2>漏洞审计提示词</h2><div class="sub">提示词决定审计范围与判定标准。拖动卡片左侧手柄可调整顺序，新建 / 编辑任务时按该顺序展示可选提示词。</div></div>
       <div class="panel-actions">
         <button class="btn primary" data-action="new-prompt">新建提示词</button>
         <button class="btn" data-action="import-prompts">导入 YAML</button>
         <button class="btn" data-action="export-prompts">导出 YAML</button>
       </div>
     </div>
-    <div class="panel-body"><div class="prompt-grid">${cards || '<div class="empty"><strong>暂无提示词</strong>新建或导入提示词后即可创建审计任务。</div>'}</div></div>`
+    <div class="panel-body"><div class="prompt-grid" data-prompt-grid="1">${cards || '<div class="empty"><strong>暂无提示词</strong>新建或导入提示词后即可创建审计任务。</div>'}</div></div>`
 }
 
 function renderSkills() {
@@ -894,8 +901,63 @@ function bindResizableTables() {
   })
 }
 
+/**
+ * 提示词卡片拖拽排序：拖动左侧手柄时实时调整 DOM 顺序，松手后保存到后端，
+ * 新建 / 编辑任务的可选列表沿用同一顺序。
+ */
+function bindPromptSorting() {
+  const grid = panel().querySelector('[data-prompt-grid]')
+  if (!grid) return
+  let draggedId = ''
+  grid.addEventListener('dragstart', event => {
+    const handle = event.target.closest('[data-prompt-drag]')
+    if (!handle) return
+    draggedId = handle.dataset.promptDrag
+    state.promptDragging = true
+    event.dataTransfer.effectAllowed = 'move'
+    // Firefox 只有写入拖拽数据后才会继续触发 dragover / drop。
+    event.dataTransfer.setData('text/plain', draggedId)
+    handle.closest('[data-prompt-card]')?.classList.add('dragging')
+  })
+  grid.addEventListener('dragover', event => {
+    if (!draggedId) return
+    const target = event.target.closest('[data-prompt-card]')
+    const dragging = grid.querySelector('.dragging')
+    if (!target || !dragging || target === dragging) return
+    event.preventDefault()
+    const rect = target.getBoundingClientRect()
+    const before = event.clientY < rect.top + rect.height / 2
+    grid.insertBefore(dragging, before ? target : target.nextSibling)
+  })
+  grid.addEventListener('drop', event => {
+    if (draggedId) event.preventDefault()
+  })
+  grid.addEventListener('dragend', () => {
+    state.promptDragging = false
+    grid.querySelector('.dragging')?.classList.remove('dragging')
+    if (!draggedId) return
+    draggedId = ''
+    savePromptOrder(grid)
+  })
+}
+
+/** 把卡片 DOM 顺序保存到后端，保证任务表单可选列表顺序一致。 */
+async function savePromptOrder(grid) {
+  const ids = [...grid.querySelectorAll('[data-prompt-card]')].map(node => node.dataset.promptCard)
+  if (ids.join('|') === state.data.prompts.map(prompt => prompt.id).join('|')) return
+  try {
+    const payload = await api('/prompts/order', { method: 'PUT', body: { ids } })
+    state.data.prompts = payload.prompts
+    toast('提示词顺序已保存')
+  } catch (error) {
+    toast(error.message, true)
+  }
+  renderPanel()
+}
+
 function bindPanelExtras() {
   bindResizableTables()
+  bindPromptSorting()
   panel().querySelectorAll('[data-filter]').forEach(node => {
     node.addEventListener(node.tagName === 'SELECT' ? 'change' : 'input', event => {
       const key = event.target.dataset.filter
@@ -1367,9 +1429,13 @@ async function openSkillModal(skillId) {
       <div class="field full"><label>SKILL.md *</label><textarea name="skill_md" rows="18" spellcheck="false" placeholder="---&#10;name: web-vuln-audit&#10;description: Web 应用漏洞审计&#10;---&#10;&#10;# 审计流程&#10;...">${esc(skillMarkdownForEditor(skill))}</textarea><div class="hint">标准格式：YAML frontmatter（name 必填，可加 description、tools、file_patterns 等）+ Markdown 正文。审计时正文与参考文件会一起注入会话。</div></div>
       <div class="field full">
         <label>参考文件（references/）</label>
-        <div id="skill-refs" class="ref-list">${references.map(reference => refRow(reference.path, reference.content)).join('')}</div>
-        <div class="ref-actions"><button type="button" class="btn small" id="skill-ref-add">添加参考文件</button></div>
-        <div class="hint">会随 SKILL.md 一起保存并导出为 ZIP；审计时自动内联。</div>
+        <div id="skill-refs" class="ref-list">${references.map(reference => refRow(reference)).join('')}</div>
+        <div class="ref-actions">
+          <button type="button" class="btn small" id="skill-ref-add">添加参考文件</button>
+          <button type="button" class="btn small" id="skill-ref-upload">上传文件</button>
+          <input type="file" id="skill-ref-upload-input" class="hidden-input" multiple>
+        </div>
+        <div class="hint">上传后默认放在 references/ 下，也可以直接在路径框里填写相对目录（如 references/lib/app.jar、assets/icons/a.png），目录不存在会自动创建。文本文件可直接编辑；二进制文件（含 .jar、.zip）先存到临时目录，点保存时再一并写入 Skill 和 DSH。</div>
       </div>
       <div class="field full"><label class="checkbox-line"><input type="checkbox" name="enabled" ${skill?.enabled === false ? '' : 'checked'}> 启用</label></div>
     </form>`
@@ -1379,15 +1445,71 @@ async function openSkillModal(skillId) {
     <button class="btn primary" type="submit" form="skill-form">${skill ? '保存' : '创建'}</button>`
   openModal(skill ? '编辑审计 Skill' : '新建审计 Skill', body, foot, modal => {
     const refs = modal.querySelector('#skill-refs')
+    // 二进制文件先上传到服务端临时目录，点保存时再整体写入 Skill。
+    let stagingId = ''
+    const ensureStaging = async () => {
+      if (!stagingId) {
+        stagingId = String((await api('/skills/staging', { method: 'POST', body: {} })).upload_id ?? '')
+      }
+      return stagingId
+    }
+    const dropStaging = () => {
+      if (!stagingId) return
+      const id = stagingId
+      stagingId = ''
+      fetch(`${API}/skills/staging/${id}`, { method: 'DELETE', cache: 'no-store' }).catch(() => {})
+    }
     modal.querySelector('#skill-ref-add')?.addEventListener('click', () => {
-      refs.insertAdjacentHTML('beforeend', refRow('', ''))
+      refs.insertAdjacentHTML('beforeend', refRow({ path: '', content: '' }))
+    })
+    const uploadInput = modal.querySelector('#skill-ref-upload-input')
+    modal.querySelector('#skill-ref-upload')?.addEventListener('click', () => uploadInput.click())
+    uploadInput?.addEventListener('change', async event => {
+      const picked = [...(event.target.files ?? [])]
+      event.target.value = ''
+      if (picked.length === 0) return
+      const used = new Set(
+        [...refs.querySelectorAll('.ref-path')].map(input => input.value.trim()).filter(Boolean),
+      )
+      let added = 0
+      try {
+        for (const file of picked) {
+          const name = file.name || 'file'
+          const path = uniqueRefPath(`references/${name}`, used)
+          const bytes = new Uint8Array(await file.arrayBuffer())
+          if (bytes.length === 0) continue
+          used.add(path)
+          if (isTextBytes(bytes)) {
+            refs.insertAdjacentHTML('beforeend', refRow({ path, content: decodeText(bytes) }))
+            added += 1
+            continue
+          }
+          const uploadId = await ensureStaging()
+          const staged = await api('/skills/staging/file', {
+            method: 'POST',
+            body: { upload_id: uploadId, path, content: bytesToBase64(bytes) },
+          })
+          refs.insertAdjacentHTML('beforeend', refRow(
+            { path, encoding: BINARY_ENCODING, size: staged.size ?? bytes.length },
+            { stagingKey: staged.staging_key },
+          ))
+          added += 1
+        }
+        if (added === 0) toast('没有读到可添加的文件内容', true)
+      } catch (error) {
+        toast(error.message, true)
+      }
     })
     refs.addEventListener('click', event => {
       const remove = event.target.closest('.ref-remove')
       if (!remove) return
       remove.closest('.ref-item')?.remove()
     })
-    modal.querySelector('[data-cancel]')?.addEventListener('click', closeModal)
+    modal.querySelector('[data-cancel]')?.addEventListener('click', () => {
+      dropStaging()
+      closeModal()
+    })
+    modal.querySelector('[data-close]')?.addEventListener('click', dropStaging)
     modal.querySelector('[data-delete]')?.addEventListener('click', async () => {
       if (!confirm(`确定删除审计 Skill「${skill.name}」？已被任务引用的 Skill 删除后，相关任务需重新选择。`)) return
       try {
@@ -1403,11 +1525,23 @@ async function openSkillModal(skillId) {
       event.preventDefault()
       const data = new FormData(event.target)
       const references = [...modal.querySelectorAll('.ref-item')]
-        .map(item => ({
-          path: String(item.querySelector('.ref-path')?.value ?? '').trim(),
-          content: String(item.querySelector('.ref-body')?.value ?? ''),
-        }))
-        .filter(reference => reference.path && reference.content.trim())
+        .map(item => {
+          const path = String(item.querySelector('.ref-path')?.value ?? '').trim()
+          // 二进制文件不回传内容：新上传的走临时目录 staging_key，已保存的按原路径回填。
+          if (item.dataset.encoding === BINARY_ENCODING) {
+            const stagingKey = item.dataset.stagingKey || ''
+            return {
+              path,
+              encoding: BINARY_ENCODING,
+              size: Number(item.dataset.size) || 0,
+              source_path: item.dataset.sourcePath || path,
+              ...(stagingKey ? { staging_key: stagingKey } : {}),
+            }
+          }
+          return { path, content: String(item.querySelector('.ref-body')?.value ?? '') }
+        })
+        .filter(reference => reference.path
+          && (reference.encoding === BINARY_ENCODING || reference.content.trim()))
       const skillMd = String(data.get('skill_md') ?? '')
       if (!skillMd.trim()) return toast('SKILL.md 不能为空', true)
       const payload = {
@@ -1416,12 +1550,31 @@ async function openSkillModal(skillId) {
         references,
         enabled: data.get('enabled') === 'on',
       }
+      const requestedName = frontmatterName(skillMd) || skill?.name || ''
       try {
-        const saved = skill
-          ? await api(`/skills/${skill.id}`, { method: 'PUT', body: payload })
-          : await api('/skills', { method: 'POST', body: payload })
+        let saved
+        let applied = ''
+        try {
+          saved = skill
+            ? await api(`/skills/${skill.id}`, { method: 'PUT', body: payload })
+            : await api('/skills', { method: 'POST', body: payload })
+        } catch (error) {
+          // 新建时同名冲突：先询问用户要全量更新还是重命名添加。
+          if (error.status !== 409 || !error.payload?.conflict) throw error
+          applied = await askSkillConflict(error.payload.conflict.names)
+          if (!applied) return
+          saved = await api('/skills', {
+            method: 'POST',
+            body: { ...payload, conflict: applied },
+          })
+        }
+        // 保存成功后服务端已清理临时目录，这里只清空本地引用。
+        stagingId = ''
         closeModal()
-        if (saved?.dsh?.synced) toast(`已保存，并同步为会话命令 /${saved.dsh.name}`)
+        const renamed = !skill && saved?.skill?.name && saved.skill.name !== requestedName
+        if (renamed) toast(`已创建，重命名为「${saved.skill.name}」`)
+        else if (applied === 'overwrite') toast(`已全量更新 Skill「${saved.skill.name}」`)
+        else if (saved?.dsh?.synced) toast(`已保存，并同步为会话命令 /${saved.dsh.name}`)
         else toast(skill ? 'Skill 已保存' : 'Skill 已创建')
         await load({ silent: true })
       } catch (error) {
@@ -1429,6 +1582,63 @@ async function openSkillModal(skillId) {
       }
     })
   })
+}
+
+/** 同名 Skill 冲突时询问：全量更新（删旧建新）或重命名添加（名称后追加当前时间）。 */
+function askSkillConflict(names) {
+  const list = (Array.isArray(names) ? names : []).filter(Boolean)
+  const shown = list.slice(0, 3).map(name => `「${name}」`).join('、')
+  const suffix = list.length > 3 ? ` 等 ${list.length} 个` : ''
+  return new Promise(resolve => {
+    const overlay = document.createElement('div')
+    overlay.className = 'overlay overlay-nested'
+    overlay.innerHTML = `
+      <div class="modal conflict-dialog" role="dialog" aria-modal="true" aria-label="同名 Skill 处理">
+        <div class="modal-head">
+          <h2>已存在同名 Skill</h2>
+          <button class="x" type="button" data-conflict-cancel>×</button>
+        </div>
+        <div class="modal-body">
+          <p class="conflict-text">${esc(shown)}${esc(suffix)} 已存在，请选择处理方式：</p>
+          <ul class="conflict-list">
+            <li><strong>更新内容</strong>：全量更新，先删除已有的同名 Skill 再新建；引用它的任务需要重新选择。</li>
+            <li><strong>重命名添加</strong>：保留已有 Skill，在原名称后追加当前时间（精确到分，如 202612161005）后新建。</li>
+          </ul>
+        </div>
+        <div class="modal-foot">
+          <span class="btn-group">
+            <button class="btn ghost" type="button" data-conflict-cancel>取消</button>
+            <button class="btn" type="button" data-conflict="rename">重命名添加</button>
+            <button class="btn primary" type="button" data-conflict="overwrite">更新内容</button>
+          </span>
+        </div>
+      </div>`
+    document.body.appendChild(overlay)
+    let closed = false
+    const finish = mode => {
+      if (closed) return
+      closed = true
+      overlay.remove()
+      resolve(mode)
+    }
+    overlay.addEventListener('click', event => {
+      const mode = event.target.closest('[data-conflict]')?.dataset.conflict
+      if (mode) {
+        finish(mode)
+        return
+      }
+      if (event.target.closest('[data-conflict-cancel]') || event.target === overlay) finish('')
+    })
+  })
+}
+
+/** 从 SKILL.md frontmatter 中取出 name，用于提示重命名后的名称。 */
+function frontmatterName(markdown) {
+  const match = String(markdown ?? '').match(/^---\r?\n([\s\S]*?)\r?\n---/)
+  if (!match) return ''
+  const line = match[1].split(/\r?\n/).find(item => /^name\s*:/.test(item))
+  if (!line) return ''
+  return line.replace(/^name\s*:/, '').trim().replace(/^["']|["']$/g, '')
 }
 
 function skillMarkdownForEditor(skill) {
@@ -1444,63 +1654,168 @@ function skillMarkdownForEditor(skill) {
   return lines.join('\n')
 }
 
-function refRow(path, content) {
-  return `<div class="ref-item">
+const BINARY_ENCODING = 'base64'
+const SKILL_ARCHIVE_FILE = /\.(zip|rar)$/i
+
+function refRow(reference, options = {}) {
+  const path = String(reference?.path ?? '')
+  if (reference?.encoding === BINARY_ENCODING) {
+    const size = Number(reference?.size) || 0
+    const stagingKey = options.stagingKey ? ` data-staging-key="${esc(options.stagingKey)}"` : ''
+    return `<div class="ref-item ref-binary" data-encoding="${BINARY_ENCODING}" data-size="${size}" data-source-path="${esc(path)}"${stagingKey}>
     <div class="ref-head">
-      <input class="ref-path" value="${esc(path ?? '')}" placeholder="references/xxx.md" spellcheck="false">
+      <input class="ref-path" value="${esc(path)}" placeholder="references/xxx" spellcheck="false">
+      <span class="ref-tag">二进制</span>
       <button type="button" class="btn small danger ref-remove">移除</button>
     </div>
-    <textarea class="ref-body" rows="5" placeholder="参考文件内容">${esc(content ?? '')}</textarea>
+    <div class="ref-note">${esc(binaryNote(path, size))}</div>
   </div>`
+  }
+  return `<div class="ref-item">
+    <div class="ref-head">
+      <input class="ref-path" value="${esc(path)}" placeholder="references/xxx.md" spellcheck="false">
+      <button type="button" class="btn small danger ref-remove">移除</button>
+    </div>
+    <textarea class="ref-body" rows="5" placeholder="参考文件内容">${esc(reference?.content ?? '')}</textarea>
+  </div>`
+}
+
+function binaryNote(path, size) {
+  const name = String(path ?? '').split('/').pop() || '未知文件'
+  const suffix = size > 0 ? ` · ${formatSize(size)}` : ''
+  return `${name}${suffix} 为二进制文件，不预览内容；保存后原样写入 Skill 目录。`
+}
+
+/** 同名参考文件自动加序号，避免上传时互相覆盖。 */
+function uniqueRefPath(path, used) {
+  if (!used.has(path)) return path
+  const slash = path.lastIndexOf('/')
+  const dot = path.lastIndexOf('.')
+  const base = dot > slash ? path.slice(0, dot) : path
+  const ext = dot > slash ? path.slice(dot) : ''
+  let index = 2
+  let candidate = `${base}-${index}${ext}`
+  while (used.has(candidate)) {
+    index += 1
+    candidate = `${base}-${index}${ext}`
+  }
+  return candidate
+}
+
+function formatSize(size) {
+  if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`
+  if (size >= 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${size} B`
 }
 
 function openSkillImportModal() {
   const body = `<div class="transfer-grid">
-    <div class="field"><label>选择 SKILL.md / ZIP / 旧版 YAML 备份</label><input type="file" id="skill-import-file" accept=".md,.markdown,.zip,.yml,.yaml,.json,.txt" multiple></div>
-    <div class="field"><label>或选择整个 Skill 目录</label><input type="file" id="skill-import-dir" webkitdirectory multiple></div>
+    <div class="field">
+      <label>选择 Skill 文件夹、ZIP / RAR 压缩包或 SKILL.md</label>
+      <div class="skill-drop" id="skill-import-drop">
+        <div class="skill-drop-text" id="skill-import-summary">把 Skill 文件夹或压缩包拖到这里，或点下面的按钮选择；插件会自动判断是目录还是压缩包</div>
+        <div class="skill-drop-actions">
+          <button type="button" class="btn small" id="skill-import-pick">选择文件 / 压缩包</button>
+          <button type="button" class="btn small" id="skill-import-pickdir">选择文件夹</button>
+        </div>
+        <input type="file" id="skill-import-file" accept=".md,.markdown,.zip,.rar,.txt" multiple>
+        <input type="file" id="skill-import-dir" webkitdirectory multiple>
+      </div>
+    </div>
     <div class="field"><label>或直接粘贴 SKILL.md 内容</label><textarea id="skill-import-text" placeholder="---&#10;name: web-vuln-audit&#10;description: ...&#10;---&#10;&#10;# 审计流程"></textarea></div>
-    <div class="hint">支持标准 SKILL.md + references/ 目录、ZIP 包，也兼容旧版 YAML/JSON 备份。导入按名称合并：同名 Skill 更新内容，新名称则创建。</div>
+    <div class="hint">支持标准 SKILL.md + references/ 目录、ZIP/RAR 压缩包；目录与压缩包内的所有文件都会导入，二进制文件（如 .jar）保留原样、编辑时不预览内容。遇到同名 Skill 会弹框选择更新内容或重命名添加。</div>
   </div>`
   const foot = `<button class="btn ghost" data-cancel="1" type="button">取消</button><button class="btn primary" id="skill-import-submit" type="button">导入</button>`
   openModal('导入审计 Skill', body, foot, modal => {
     modal.querySelector('[data-cancel]')?.addEventListener('click', closeModal)
-    modal.querySelector('#skill-import-file').addEventListener('change', async event => {
-      const files = [...(event.target.files ?? [])]
-      const textFile = files.find(file => /\.(md|markdown|txt)$/i.test(file.name))
-      if (files.length === 1 && textFile) modal.querySelector('#skill-import-text').value = await textFile.text()
+    const selection = { files: [], fromDirectory: false }
+    const summary = modal.querySelector('#skill-import-summary')
+    const setSelection = (files, fromDirectory) => {
+      selection.files = files
+      selection.fromDirectory = fromDirectory
+      summary.textContent = describeSkillSelection(files, fromDirectory)
+    }
+    const fileInput = modal.querySelector('#skill-import-file')
+    const dirInput = modal.querySelector('#skill-import-dir')
+    modal.querySelector('#skill-import-pick').addEventListener('click', () => fileInput.click())
+    modal.querySelector('#skill-import-pickdir').addEventListener('click', () => dirInput.click())
+    fileInput.addEventListener('change', async event => {
+      const files = [...(event.target.files ?? [])].map(file => ({ file, path: file.name }))
+      setSelection(files, false)
+      const textFile = files.length === 1 && /\.(md|markdown|txt)$/i.test(files[0].path) ? files[0].file : null
+      if (textFile) modal.querySelector('#skill-import-text').value = await textFile.text()
     })
-    modal.querySelector('#skill-import-dir').addEventListener('change', () => {
+    dirInput.addEventListener('change', event => {
+      const files = [...(event.target.files ?? [])].map(file => ({
+        file,
+        path: file.webkitRelativePath || file.name,
+      }))
+      setSelection(files, true)
       modal.querySelector('#skill-import-text').value = ''
     })
-    modal.querySelector('#skill-import-submit').addEventListener('click', async () => {
-      const picked = [...(modal.querySelector('#skill-import-file').files ?? [])]
-      const directory = [...(modal.querySelector('#skill-import-dir').files ?? [])]
+    const drop = modal.querySelector('#skill-import-drop')
+    drop.addEventListener('dragover', event => {
+      event.preventDefault()
+      drop.classList.add('is-over')
+    })
+    drop.addEventListener('dragleave', () => drop.classList.remove('is-over'))
+    drop.addEventListener('drop', async event => {
+      event.preventDefault()
+      drop.classList.remove('is-over')
+      try {
+        const files = await collectDroppedFiles(event.dataTransfer)
+        if (files.length === 0) {
+          toast('没有识别到可导入的文件', true)
+          return
+        }
+        setSelection(files, files.some(item => item.path.includes('/')))
+        modal.querySelector('#skill-import-text').value = ''
+      } catch (error) {
+        toast(error.message, true)
+      }
+    })
+    const runImport = async conflict => {
       const text = String(modal.querySelector('#skill-import-text').value ?? '').trim()
+      const { files, fromDirectory } = selection
+      const mode = conflict ? { conflict } : {}
+      const single = !fromDirectory && files.length === 1 ? files[0] : null
+      if (single && SKILL_ARCHIVE_FILE.test(single.path)) {
+        return api('/skills/import-zip', {
+          method: 'POST',
+          body: { zip: await fileToBase64(single.file), ...mode },
+        })
+      }
+      const payload = []
+      let totalBytes = 0
+      for (const item of files) {
+        const entry = await readImportFile(item.file, item.path)
+        if (!entry) continue
+        totalBytes += Number(item.file.size) || entry.size || entry.content.length
+        if (totalBytes > 100 * 1024 * 1024) {
+          throw new Error('所选内容超过 100MB，请分批导入，或打包成 ZIP / RAR 后再导入')
+        }
+        payload.push(entry)
+      }
+      if (text) payload.push({ path: 'SKILL.md', content: text })
+      if (payload.length === 0) throw new Error('请选择包含 SKILL.md 的文件或目录')
+      return api('/skills/import-files', { method: 'POST', body: { files: payload, ...mode } })
+    }
+    modal.querySelector('#skill-import-submit').addEventListener('click', async () => {
       try {
         let result
-        const zip = picked.find(file => /\.zip$/i.test(file.name))
-        const backup = picked.find(file => /\.(yml|yaml|json)$/i.test(file.name))
-        if (zip) {
-          result = await api('/skills/import-zip', { method: 'POST', body: { zip: await fileToBase64(zip) } })
-        } else if (backup) {
-          result = await api('/skills/import', { method: 'POST', body: { yaml: await backup.text() } })
-        } else {
-          const files = [...directory, ...picked.filter(file => !/\.zip$/i.test(file.name))]
-          if (files.length === 0 && text) files.push({ name: 'SKILL.md', text: async () => text })
-          const payload = []
-          for (const file of files) {
-            if (!SKILL_TEXT_FILE.test(file.name)) continue
-            payload.push({
-              path: file.webkitRelativePath || file.name,
-              content: typeof file.text === 'function' ? await file.text() : '',
-            })
-          }
-          if (payload.length === 0) throw new Error('请选择包含 SKILL.md 的文件或目录')
-          result = await api('/skills/import-files', { method: 'POST', body: { files: payload } })
+        try {
+          result = await runImport('')
+        } catch (error) {
+          // 同名冲突：先询问用户，再按选择重新导入。
+          if (error.status !== 409 || !error.payload?.conflict) throw error
+          const mode = await askSkillConflict(error.payload.conflict.names)
+          if (!mode) return
+          result = await runImport(mode)
         }
         closeModal()
         const synced = Number(result.dsh_synced ?? 0)
-        toast(`导入完成：新增 ${result.created}，更新 ${result.updated}${synced ? `，已同步 ${synced} 个到 DSH` : ''}`)
+        const renamed = Number(result.renamed ?? 0)
+        toast(`导入完成：新增 ${result.created}，更新 ${result.updated}${renamed ? `，重命名 ${renamed} 个` : ''}${synced ? `，已同步 ${synced} 个到 DSH` : ''}`)
         await load({ silent: true })
       } catch (error) {
         toast(error.message, true)
@@ -1509,13 +1824,82 @@ function openSkillImportModal() {
   })
 }
 
-const SKILL_TEXT_FILE = /\.(md|markdown|txt|json|yaml|yml)$/i
+function describeSkillSelection(files, fromDirectory) {
+  if (!files || files.length === 0) return '把 Skill 文件夹或压缩包拖到这里，或点下面的按钮选择；插件会自动判断是目录还是压缩包'
+  if (!fromDirectory && files.length === 1) return `已选择：${files[0].path}`
+  const first = files[0].path
+  const root = first.includes('/') ? `${first.split('/')[0]}/` : ''
+  return `已选择 ${files.length} 个文件${root ? `（${root}）` : ''}`
+}
+
+/** 递归收集拖入的文件夹 / 压缩包内容，保留相对路径。 */
+async function collectDroppedFiles(dataTransfer) {
+  const items = [...(dataTransfer?.items ?? [])]
+  const entries = items
+    .map(item => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
+    .filter(Boolean)
+  if (entries.length === 0) {
+    return [...(dataTransfer?.files ?? [])].map(file => ({ file, path: file.name }))
+  }
+  const collected = []
+  for (const entry of entries) await walkDroppedEntry(entry, '', collected)
+  return collected
+}
+
+async function walkDroppedEntry(entry, prefix, collected) {
+  if (!entry) return
+  if (entry.isFile) {
+    const file = await new Promise((resolve, reject) => entry.file(resolve, reject))
+    collected.push({ file, path: prefix ? `${prefix}/${file.name}` : file.name })
+    return
+  }
+  if (!entry.isDirectory) return
+  const base = prefix ? `${prefix}/${entry.name}` : entry.name
+  const reader = entry.createReader()
+  while (true) {
+    const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject))
+    if (batch.length === 0) break
+    for (const child of batch) await walkDroppedEntry(child, base, collected)
+  }
+}
+
+/** 读取单个导入文件：可解码为 UTF-8 的按文本，其余按 Base64 保留原始字节。 */
+async function readImportFile(file, explicitPath) {
+  if (typeof file?.arrayBuffer !== 'function') return null
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  const path = explicitPath || file.webkitRelativePath || file.name
+  if (!path) return null
+  if (isTextBytes(bytes)) return { path, content: decodeText(bytes) }
+  if (bytes.length === 0) return null
+  return { path, content: bytesToBase64(bytes), encoding: BINARY_ENCODING, size: bytes.length }
+}
+
+function isTextBytes(bytes) {
+  if (bytes.length === 0) return true
+  const sample = bytes.subarray(0, Math.min(8192, bytes.length))
+  if (sample.includes(0)) return false
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function decodeText(bytes) {
+  return new TextDecoder('utf-8').decode(bytes)
+}
 
 async function fileToBase64(file) {
-  const buffer = await file.arrayBuffer()
-  const bytes = new Uint8Array(buffer)
+  return bytesToBase64(new Uint8Array(await file.arrayBuffer()))
+}
+
+function bytesToBase64(bytes) {
+  const chunkSize = 0x8000
   let binary = ''
-  for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index])
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize))
+  }
   return btoa(binary)
 }
 
@@ -1889,7 +2273,7 @@ function bindEvents() {
 }
 
 async function poll() {
-  if (document.hidden || state.modalOpen || document.body.classList.contains('col-resizing')) return
+  if (document.hidden || state.modalOpen || state.promptDragging || document.body.classList.contains('col-resizing')) return
   const active = document.activeElement
   if (active && active.closest('#panel') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) return
   await load({ silent: true })

@@ -3,20 +3,24 @@ import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildTaskReport } from './report.js'
 import { buildState, createTask, updateTask } from './service.js'
-import { buildSkillFiles, groupSkillFiles, normaliseSkillInput } from './skillpack.js'
+import { BINARY_ENCODING, buildSkillFiles, buildSkillMarkdown, groupSkillFiles, normaliseSkillInput } from './skillpack.js'
 import { removeSkillFromDsh, syncSkillToDsh } from './dshskills.js'
-import { createZip, readZip } from './zip.js'
+import { createZip, readArchive } from './zip.js'
 import {
-  parsePromptsDocument,
-  parseSkillsDocument,
-  stringifyPromptsDocument,
-  stringifySkillsDocument,
-} from './yaml.js'
+  createStagingUpload,
+  deleteStagingUpload,
+  readStagedFile,
+  stagingRoot,
+  uploadIdOf,
+  writeStagedFile,
+} from './staging.js'
+import { parsePromptsDocument, stringifyPromptsDocument } from './yaml.js'
 import { FINDING_STATUSES, SEVERITIES, normaliseSeverity } from './util.js'
 
 const WEB_ROOT = fileURLToPath(new URL('./web/', import.meta.url))
 const API_PREFIX = '/api/'
-const MAX_BODY_BYTES = 16 * 1024 * 1024
+// 目录/压缩包导入会把二进制文件按 Base64 上传，体积约为原文件的 1.34 倍。
+const MAX_BODY_BYTES = 128 * 1024 * 1024
 
 const STATIC_FILES = {
   'index.html': 'text/html; charset=utf-8',
@@ -49,7 +53,9 @@ export function createApiHandler({ store, runner, scheduler, dataDir, listModels
       serveStatic(res, base)
     } catch (error) {
       const status = Number(error?.status) || 500
-      sendJson(res, status, { error: String(error?.message ?? error) })
+      const payload = { error: String(error?.message ?? error) }
+      if (error?.conflict) payload.conflict = error.conflict
+      sendJson(res, status, payload)
     }
   }
 }
@@ -327,6 +333,13 @@ async function handlePrompts(req, res, segments, context) {
     sendJson(res, 201, { prompt })
     return
   }
+  if (method === 'PUT' && id === 'order' && segments.length === 2) {
+    const body = await readJsonBody(req)
+    const ids = Array.isArray(body.ids) ? body.ids.map(value => String(value)).filter(Boolean) : []
+    if (ids.length === 0) throw httpError(400, '缺少提示词顺序')
+    sendJson(res, 200, { prompts: store.reorderPrompts(ids) })
+    return
+  }
   if (method === 'PUT' && segments.length === 2) {
     const body = await readJsonBody(req)
     const current = store.getPrompt(id)
@@ -356,27 +369,41 @@ async function handlePrompts(req, res, segments, context) {
 }
 
 async function handleSkills(req, res, segments, context) {
-  const { store, invalidateSkills } = context
+  const { store, invalidateSkills, dataDir } = context
   const method = req.method ?? 'GET'
   const id = segments[1]
   const action = segments[2]
+  const stagedRoot = stagingRoot(dataDir)
 
+  if (method === 'POST' && id === 'staging' && segments.length === 2) {
+    sendJson(res, 201, { upload_id: createStagingUpload(stagedRoot) })
+    return
+  }
+  if (method === 'POST' && id === 'staging' && action === 'file') {
+    const body = await readJsonBody(req)
+    const base64 = String(body.content ?? '').replace(/^data:[^,]*,/, '')
+    if (!base64) throw httpError(400, '没有收到文件内容')
+    let buffer
+    try {
+      buffer = Buffer.from(base64.replace(/\s+/g, ''), 'base64')
+    } catch {
+      throw httpError(400, '文件内容不是合法的 Base64')
+    }
+    const saved = writeStagedFile(stagedRoot, body.upload_id, body.path, buffer)
+    sendJson(res, 201, saved)
+    return
+  }
+  if (method === 'DELETE' && id === 'staging' && segments.length === 3) {
+    deleteStagingUpload(stagedRoot, action)
+    sendJson(res, 200, { deleted: true })
+    return
+  }
   if (method === 'GET' && segments.length === 1) {
-    sendJson(res, 200, { skills: store.listSkills() })
+    sendJson(res, 200, { skills: store.listSkills().map(publicSkill) })
     return
   }
   if (method === 'GET' && id === 'export' && action === 'zip') {
     sendZip(res, buildAllSkillsArchive(store), `audit-skills-${stampNow()}.zip`)
-    return
-  }
-  if (method === 'GET' && id === 'export') {
-    const skills = store.listSkills()
-    res.writeHead(200, {
-      'Content-Type': 'application/yaml; charset=utf-8',
-      'Content-Disposition': `attachment; filename="audit-skills-${stampNow()}.yml"`,
-      'Cache-Control': 'no-store',
-    })
-    res.end(stringifySkillsDocument(skills))
     return
   }
   if (method === 'GET' && action === 'export') {
@@ -388,23 +415,7 @@ async function handleSkills(req, res, segments, context) {
   if (method === 'GET' && segments.length === 2) {
     const skill = store.getSkill(id)
     if (!skill) throw httpError(404, 'Skill 不存在')
-    sendJson(res, 200, { skill })
-    return
-  }
-  if (method === 'POST' && id === 'import') {
-    const body = await readJsonBody(req)
-    const records = parseSkillsDocument(body.yaml ?? '')
-    if (records.length === 0) throw httpError(400, '备份文件中没有有效的 Skill')
-    let created = 0
-    let updated = 0
-    let dshSynced = 0
-    for (const record of records) {
-      const result = store.upsertSkillByName(record)
-      if (result.created) created += 1
-      else updated += 1
-      if (syncSkillMirror(result.skill, invalidateSkills).synced) dshSynced += 1
-    }
-    sendJson(res, 200, { created, updated, total: records.length, dsh_synced: dshSynced })
+    sendJson(res, 200, { skill: publicSkill(skill) })
     return
   }
   if (method === 'POST' && id === 'import-files') {
@@ -412,45 +423,60 @@ async function handleSkills(req, res, segments, context) {
     const files = Array.isArray(body.files) ? body.files : []
     if (files.length === 0) throw httpError(400, '没有收到要导入的文件')
     const groups = groupSkillFiles(files)
-    const result = importSkillGroups(store, groups, invalidateSkills)
+    const result = importSkillGroups(store, groups, invalidateSkills, body.conflict)
     sendJson(res, 200, result)
     return
   }
   if (method === 'POST' && id === 'import-zip') {
     const body = await readJsonBody(req)
     const base64 = String(body.zip ?? body.data ?? '').replace(/^data:[^,]*,/, '')
-    if (!base64) throw httpError(400, '没有收到 ZIP 文件内容')
+    if (!base64) throw httpError(400, '没有收到压缩包内容')
     let buffer
     try {
-      buffer = Buffer.from(base64, 'base64')
+      buffer = Buffer.from(base64.replace(/\s+/g, ''), 'base64')
     } catch {
-      throw httpError(400, 'ZIP 文件内容不是合法的 Base64')
+      throw httpError(400, '压缩包内容不是合法的 Base64')
     }
-    const files = readZip(buffer)
-    if (files.length === 0) throw httpError(400, 'ZIP 中没有可读取的文本文件')
+    if (buffer.length === 0) throw httpError(400, '压缩包内容为空')
+    const files = await readArchive(buffer)
+    if (files.length === 0) throw httpError(400, '压缩包中没有可读取的文件')
     const groups = groupSkillFiles(files)
-    const result = importSkillGroups(store, groups, invalidateSkills)
+    const result = importSkillGroups(store, groups, invalidateSkills, body.conflict)
     sendJson(res, 200, result)
     return
   }
   if (method === 'POST' && segments.length === 1) {
     const body = await readJsonBody(req)
-    const fields = normaliseSkillInput(body)
-    if (store.getSkillByName(fields.name)) throw httpError(400, '同名 Skill 已存在')
+    const staged = resolveStagedReferences(dataDir, body.references)
+    let fields = normaliseSkillInput({ ...body, references: staged.references })
+    const existing = store.getSkillByName(fields.name)
+    const mode = conflictMode(body.conflict)
+    if (existing && !mode) throw skillConflictError([fields.name])
+    if (existing && mode === 'overwrite') {
+      // 全量更新：先删掉同名 Skill（含 DSH 镜像），再按提交内容新建。
+      removeSkillFromDsh(existing)
+      invalidateSkills()
+      store.deleteSkill(existing.id)
+    } else if (existing) {
+      fields = renameSkillFields(fields, uniqueSkillName(store, fields.name))
+    }
     const skill = store.createSkill({ ...fields, builtin: false })
-    sendJson(res, 201, { skill, dsh: syncSkillMirror(skill, invalidateSkills) })
+    dropStagedUploads(stagedRoot, staged.uploadIds)
+    sendJson(res, 201, { skill: publicSkill(skill), dsh: syncSkillMirror(skill, invalidateSkills) })
     return
   }
   if (method === 'PUT' && segments.length === 2) {
     const body = await readJsonBody(req)
     const current = store.getSkill(id)
     if (!current) throw httpError(404, 'Skill 不存在')
-    const fields = normaliseSkillInput(body, current)
+    const staged = resolveStagedReferences(dataDir, body.references)
+    const fields = normaliseSkillInput({ ...body, references: staged.references }, current)
     if (!fields.name) throw httpError(400, 'Skill 名称不能为空')
     const duplicate = store.getSkillByName(fields.name)
     if (duplicate && duplicate.id !== id) throw httpError(400, '同名 Skill 已存在')
     const skill = store.updateSkill(id, fields)
-    sendJson(res, 200, { skill, dsh: syncSkillMirror(skill, invalidateSkills) })
+    dropStagedUploads(stagedRoot, staged.uploadIds)
+    sendJson(res, 200, { skill: publicSkill(skill), dsh: syncSkillMirror(skill, invalidateSkills) })
     return
   }
   if (method === 'DELETE' && segments.length === 2) {
@@ -467,30 +493,132 @@ async function handleSkills(req, res, segments, context) {
   throw httpError(404, '接口不存在')
 }
 
-/** Import parsed SKILL.md packages by name, updating existing skills in place. */
-function importSkillGroups(store, groups, invalidate = () => {}) {
+/**
+ * Import parsed SKILL.md packages.
+ *
+ * 遇到同名 Skill 时按 `conflict` 处理：'overwrite' 删除旧记录后新建（全量替换），
+ * 'rename' 在原名称后追加当前时间后新建；未指定时返回 409，让前端询问用户。
+ */
+function importSkillGroups(store, groups, invalidate = () => {}, conflict = '') {
   if (!Array.isArray(groups) || groups.length === 0) throw httpError(400, '没有找到可导入的 SKILL.md')
-  let created = 0
-  let updated = 0
-  let dshSynced = 0
-  const imported = []
-  for (const group of groups) {
-    let fields
+  const prepared = groups.map(group => {
     try {
-      fields = normaliseSkillInput({
+      return normaliseSkillInput({
         skill_md: group.skill_md,
         references: group.references,
       })
     } catch (error) {
       throw httpError(Number(error?.status) || 400, String(error?.message ?? error))
     }
-    const result = store.upsertSkillByName({ ...fields, builtin: false })
-    if (result.created) created += 1
-    else updated += 1
-    if (syncSkillMirror(result.skill, invalidate).synced) dshSynced += 1
-    imported.push({ id: result.skill.id, name: result.skill.name })
+  })
+
+  const duplicates = prepared
+    .filter(fields => store.getSkillByName(fields.name))
+    .map(fields => fields.name)
+  const mode = conflictMode(conflict)
+  if (duplicates.length > 0 && !mode) throw skillConflictError([...new Set(duplicates)])
+
+  let created = 0
+  let updated = 0
+  let renamed = 0
+  let dshSynced = 0
+  const imported = []
+  for (const fields of prepared) {
+    const existing = store.getSkillByName(fields.name)
+    let target = fields
+    if (existing && mode === 'overwrite') {
+      removeSkillFromDsh(existing)
+      invalidate()
+      store.deleteSkill(existing.id)
+      updated += 1
+    } else if (existing) {
+      target = renameSkillFields(fields, uniqueSkillName(store, fields.name))
+      created += 1
+      renamed += 1
+    } else {
+      created += 1
+    }
+    const skill = store.createSkill({ ...target, builtin: false })
+    if (syncSkillMirror(skill, invalidate).synced) dshSynced += 1
+    imported.push({ id: skill.id, name: skill.name })
   }
-  return { created, updated, total: groups.length, skills: imported, dsh_synced: dshSynced }
+  return { created, updated, total: groups.length, skills: imported, renamed, dsh_synced: dshSynced }
+}
+
+/** 规范化前端传来的冲突处理方式，非法值按“未选择”处理。 */
+function conflictMode(value) {
+  const mode = String(value ?? '').trim().toLowerCase()
+  return mode === 'overwrite' || mode === 'rename' ? mode : ''
+}
+
+/**
+ * 把临时上传区里的文件读成 Base64，替换前端只传的 `staging_key`。
+ * 保存成功后调用方再用返回的 uploadIds 清理临时目录。
+ */
+function resolveStagedReferences(dataDir, references) {
+  const list = Array.isArray(references) ? references : null
+  if (!list) return { references, uploadIds: [] }
+  const root = stagingRoot(dataDir)
+  const uploadIds = new Set()
+  const resolved = list.map(item => {
+    const key = String(item?.staging_key ?? '').trim()
+    if (!key) return item
+    const buffer = readStagedFile(root, key)
+    if (!buffer) {
+      throw httpError(400, `上传的参考文件已过期，请重新上传：${String(item?.path ?? key)}`)
+    }
+    const uploadId = uploadIdOf(key)
+    if (uploadId) uploadIds.add(uploadId)
+    return {
+      path: item?.path,
+      content: buffer.toString('base64'),
+      encoding: BINARY_ENCODING,
+      size: buffer.length,
+    }
+  })
+  return { references: resolved, uploadIds: [...uploadIds] }
+}
+
+/** 保存成功后删除本次上传的临时目录；失败时保留，便于重试。 */
+function dropStagedUploads(root, uploadIds) {
+  for (const uploadId of uploadIds ?? []) deleteStagingUpload(root, uploadId)
+}
+
+/** 同名冲突：409 + 冲突名称列表，前端据此弹框询问。 */
+function skillConflictError(names) {
+  const error = httpError(409, `同名 Skill 已存在：${names.join('、')}`)
+  error.conflict = { type: 'skill-name', names }
+  return error
+}
+
+/** 重命名规则：原名后追加当前时间（精确到分），仍冲突则继续追加。 */
+function uniqueSkillName(store, base) {
+  const stamp = minuteStamp()
+  let name = `${base}${stamp}`
+  while (store.getSkillByName(name)) name += stamp
+  return name
+}
+
+function minuteStamp() {
+  const now = new Date()
+  const pad = value => String(value).padStart(2, '0')
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}`
+}
+
+/** 改名后重建 SKILL.md，保证 frontmatter 的 name 与记录一致。 */
+function renameSkillFields(fields, name) {
+  const manifest = {
+    ...(fields.manifest && typeof fields.manifest === 'object' ? fields.manifest : {}),
+    name,
+  }
+  const skillMd = buildSkillMarkdown({
+    manifest,
+    content: fields.content,
+    name,
+    description: fields.description,
+    category: fields.category,
+  })
+  return { ...fields, name, manifest, skill_md: skillMd }
 }
 
 /** Mirror a skill into DSH; failures must never break the import/save request. */
@@ -515,7 +643,11 @@ function buildAllSkillsArchive(store) {
     if (usedNames.has(slug)) slug = `${slug}-${skill.id.slice(-4)}`
     usedNames.add(slug)
     for (const file of buildSkillFiles(skill)) {
-      entries.push({ path: `${slug}/${file.path}`, content: file.content })
+      entries.push({
+        path: `${slug}/${file.path}`,
+        content: file.content,
+        ...(file.encoding ? { encoding: file.encoding } : {}),
+      })
     }
   }
   return createZip(entries)
@@ -710,6 +842,23 @@ async function readJsonBody(req) {
     })
     req.on('error', reject)
   })
+}
+
+/** 二进制参考文件不在前端预览，只返回路径与大小。 */
+function publicSkill(skill) {
+  if (!skill || !Array.isArray(skill.references)) return skill
+  return {
+    ...skill,
+    references: skill.references.map(reference => (
+      reference?.encoding === BINARY_ENCODING
+        ? {
+            path: reference.path,
+            encoding: BINARY_ENCODING,
+            size: Number(reference.size) || 0,
+          }
+        : reference
+    )),
+  }
 }
 
 function sendJson(res, status, payload) {

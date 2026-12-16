@@ -4,15 +4,16 @@ const LOCAL_SIGNATURE = 0x04034b50
 const CENTRAL_SIGNATURE = 0x02014b50
 const EOCD_SIGNATURE = 0x06054b50
 const UTF8_FLAG = 0x0800
-const MAX_ENTRIES = 400
-const MAX_UNCOMPRESSED = 32 * 1024 * 1024
+const MAX_ENTRIES = 2000
+const MAX_UNCOMPRESSED = 64 * 1024 * 1024
 
-/** Build a ZIP archive from text entries ({ path, content }). */
+/** Build a ZIP archive from entries ({ path, content, encoding }). */
 export function createZip(entries) {
   const list = (Array.isArray(entries) ? entries : [])
     .map(entry => ({
       path: safePath(entry?.path),
       content: String(entry?.content ?? ''),
+      encoding: entry?.encoding === 'base64' ? 'base64' : '',
     }))
     .filter(entry => entry.path)
   const { time, date } = dosTimestamp(new Date())
@@ -23,7 +24,9 @@ export function createZip(entries) {
 
   for (const entry of list) {
     const nameBuffer = Buffer.from(`${entry.path}`, 'utf8')
-    const dataBuffer = Buffer.from(entry.content, 'utf8')
+    const dataBuffer = entry.encoding === 'base64'
+      ? Buffer.from(entry.content, 'base64')
+      : Buffer.from(entry.content, 'utf8')
     const compressed = deflateRawSync(dataBuffer)
     const crc = crc32(dataBuffer)
 
@@ -120,14 +123,100 @@ export function readZip(buffer) {
     if (crc32(buffer) !== crc) {
       throw inputError(`ZIP 文件校验失败：${name}`)
     }
-    const content = buffer.toString('utf8')
-
     const path = safePath(name)
-    if (!path) continue
-    entries.push({ path, content })
+    if (!path || name.endsWith('/')) continue
+    entries.push(decodeEntry(path, buffer))
   }
 
   return entries
+}
+
+/** Detect the archive format and read ZIP or RAR entries. */
+export async function readArchive(buffer) {
+  const data = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? [])
+  if (isRar(data)) return readRar(data)
+  return readZip(data)
+}
+
+function isRar(data) {
+  return data.length >= 7
+    && data[0] === 0x52
+    && data[1] === 0x61
+    && data[2] === 0x72
+    && data[3] === 0x21
+    && data[4] === 0x1a
+    && data[5] === 0x07
+}
+
+async function readRar(data) {
+  let unrar
+  try {
+    unrar = await import('node-unrar-js')
+  } catch (error) {
+    throw inputError(`当前环境缺少 RAR 解压组件：${error?.message ?? error}`)
+  }
+  let extractor
+  try {
+    extractor = await unrar.createExtractorFromData({ data: new Uint8Array(data) })
+  } catch (error) {
+    throw inputError(`不是有效的 RAR 文件：${error?.message ?? error}`)
+  }
+
+  let headers
+  try {
+    headers = [...extractor.getFileList().fileHeaders]
+  } catch (error) {
+    throw inputError(`读取 RAR 文件列表失败：${error?.message ?? error}`)
+  }
+  if (headers.length > MAX_ENTRIES) {
+    throw inputError(`RAR 内文件数量过多（${headers.length}），上限 ${MAX_ENTRIES}`)
+  }
+  let declaredSize = 0
+  for (const header of headers) {
+    if (header.flags?.directory) continue
+    if (header.flags?.encrypted) throw inputError(`RAR 内文件已加密，无法导入：${header.name}`)
+    declaredSize += Number(header.unpSize) || 0
+    if (declaredSize > MAX_UNCOMPRESSED) throw inputError('RAR 解压后内容过大')
+  }
+
+  const entries = []
+  let totalSize = 0
+  try {
+    const extracted = extractor.extract({ files: header => !header.flags?.directory })
+    for (const file of extracted.files) {
+      const header = file.fileHeader
+      if (header.flags?.directory) continue
+      const path = safePath(header.name)
+      if (!path) continue
+      const bytes = file.extraction
+      if (!bytes) continue
+      totalSize += bytes.length
+      if (totalSize > MAX_UNCOMPRESSED) throw inputError('RAR 解压后内容过大')
+      entries.push(decodeEntry(path, Buffer.from(bytes)))
+    }
+  } catch (error) {
+    if (error?.status === 400) throw error
+    throw inputError(`解压 RAR 失败：${error?.message ?? error}`)
+  }
+  return entries
+}
+
+/** Decode archive bytes as UTF-8 text when possible, otherwise keep base64. */
+function decodeEntry(path, buffer) {
+  if (looksLikeText(buffer)) return { path, content: buffer.toString('utf8') }
+  return { path, content: buffer.toString('base64'), encoding: 'base64' }
+}
+
+function looksLikeText(buffer) {
+  if (buffer.length === 0) return true
+  const sample = buffer.subarray(0, Math.min(8192, buffer.length))
+  if (sample.includes(0)) return false
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(buffer)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function buildCentral(nameBuffer, dataBuffer, compressed, crc, time, date, offset) {

@@ -1,7 +1,7 @@
 import { parseYamlDocument } from './yaml.js'
 
 const SKILL_FILE = /(^|\/)SKILL\.md$/i
-const TEXT_EXTENSION = /\.(md|markdown|txt|json|yaml|yml|csv|xml|html|htm|js|mjs|cjs|ts|py|go|java|kt|php|rb|rs|sh|ps1|sql|conf|ini|properties)$/i
+export const BINARY_ENCODING = 'base64'
 
 /** Split a SKILL.md document into YAML frontmatter and Markdown body. */
 export function parseSkillMarkdown(text) {
@@ -50,7 +50,7 @@ export function normaliseSkillInput(input, current = {}) {
   ).trim()
   const content = parsed.body || String(input.content ?? current.content ?? '').replace(/\r\n/g, '\n')
   const references = input.references !== undefined
-    ? normaliseReferences(input.references)
+    ? normaliseReferences(input.references, current.references ?? [])
     : normaliseReferences(current.references ?? [])
 
   const category = String(input.category ?? current.category ?? '').trim()
@@ -81,12 +81,33 @@ export function normaliseSkillInput(input, current = {}) {
 }
 
 /** Normalise reference files and reject unsafe paths. */
-export function normaliseReferences(references) {
+export function normaliseReferences(references, existing = []) {
   const list = coerceReferenceList(references)
+  const existingBinary = new Map(
+    (Array.isArray(existing) ? existing : [])
+      .filter(item => item?.encoding === BINARY_ENCODING && item.path)
+      .map(item => [String(item.path), String(item.content ?? '')]),
+  )
   const seen = new Map()
   for (const item of list) {
     const path = cleanReferencePath(item?.path ?? item?.name)
     if (!path) continue
+    if (item?.encoding === BINARY_ENCODING) {
+      // 编辑已有 Skill 时前端只回传路径，二进制内容按原路径或 source_path 取回。
+      const sourcePath = cleanReferencePath(item?.source_path) || path
+      const content = String(item?.content ?? '').replace(/\s+/g, '')
+        || existingBinary.get(sourcePath)
+        || existingBinary.get(path)
+        || ''
+      if (!content) continue
+      seen.set(path, {
+        path,
+        content,
+        encoding: BINARY_ENCODING,
+        size: Number(item?.size) || Buffer.byteLength(content, BINARY_ENCODING),
+      })
+      continue
+    }
     const content = String(item?.content ?? '')
     if (!content.trim()) continue
     seen.set(path, { path, content })
@@ -106,9 +127,20 @@ export function skillPromptContent(skill) {
   }
   const references = normaliseReferences(skill.references ?? [])
   if (references.length === 0) return body
-  const parts = [body, '# Skill 参考文件（已内联，无需读取；下文提到的 references/ 路径即以下内容）']
-  for (const reference of references) {
-    parts.push(`## ${reference.path}\n\n${reference.content.trim()}`)
+  const textReferences = references.filter(reference => reference.encoding !== BINARY_ENCODING)
+  const binaryReferences = references.filter(reference => reference.encoding === BINARY_ENCODING)
+  const parts = [body]
+  if (textReferences.length > 0) {
+    parts.push('# Skill 参考文件（已内联，无需读取；下文提到的 references/ 路径即以下内容）')
+    for (const reference of textReferences) {
+      parts.push(`## ${reference.path}\n\n${reference.content.trim()}`)
+    }
+  }
+  if (binaryReferences.length > 0) {
+    parts.push('# Skill 二进制参考文件（未内联，按需从 Skill 目录读取）')
+    for (const reference of binaryReferences) {
+      parts.push(`- ${reference.path}`)
+    }
   }
   return parts.join('\n\n')
 }
@@ -122,7 +154,11 @@ export function buildSkillFiles(skill) {
   const references = normaliseReferences(skill.references ?? [])
   return [
     { path: 'SKILL.md', content: markdown },
-    ...references.map(reference => ({ path: reference.path, content: reference.content })),
+    ...references.map(reference => ({
+      path: reference.path,
+      content: reference.content,
+      ...(reference.encoding === BINARY_ENCODING ? { encoding: BINARY_ENCODING } : {}),
+    })),
   ]
 }
 
@@ -132,10 +168,11 @@ export function groupSkillFiles(files) {
     .map(file => ({
       path: cleanArchivePath(file?.path ?? file?.name),
       content: String(file?.content ?? ''),
+      encoding: file?.encoding === BINARY_ENCODING ? BINARY_ENCODING : '',
     }))
-    .filter(file => file.path && file.content.trim() !== '' && isTextPath(file.path))
+    .filter(file => file.path && file.content.trim() !== '')
 
-  const skillEntries = entries.filter(entry => SKILL_FILE.test(entry.path))
+  const skillEntries = entries.filter(entry => SKILL_FILE.test(entry.path) && !entry.encoding)
   if (skillEntries.length === 0) {
     throw inputError('导入内容中没有找到 SKILL.md')
   }
@@ -152,6 +189,7 @@ export function groupSkillFiles(files) {
       .map(entry => ({
         path: relativeTo(entry.path, base),
         content: entry.content,
+        ...(entry.encoding ? { encoding: entry.encoding } : {}),
       }))
     const parsed = parseSkillMarkdown(skillEntry.content)
     groups.push({
@@ -209,10 +247,6 @@ function basenameOf(path) {
   if (!path) return ''
   const index = path.lastIndexOf('/')
   return index === -1 ? path : path.slice(index + 1)
-}
-
-function isTextPath(path) {
-  return SKILL_FILE.test(path) || TEXT_EXTENSION.test(path)
 }
 
 function isPlainObject(value) {
