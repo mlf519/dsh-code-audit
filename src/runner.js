@@ -11,26 +11,62 @@ import { clip, nowIso } from './util.js'
 const STALL_CHECK_MS = 5 * 60_000
 
 /** Normalize prompt names so spacing and punctuation differences still match. */
-const normalizePromptName = value => String(value ?? '')
+export const normalizePromptName = value => String(value ?? '')
   .replace(/\s+/g, '')
   .replace(/[（）()【】[\]：:·、,，.。\-_/]/g, '')
   .toLowerCase()
 
+/** 两套审计类型名单是否一致（忽略选择顺序）。 */
+const sameScopeNames = (left, right) => {
+  if (left.length !== right.length) return false
+  const expected = new Set(left)
+  return right.every(name => expected.has(name))
+}
+
+/** 构建随进度落库的审计范围快照，供断点继续时校验任务设置是否变更。 */
+const scopeSnapshot = ({ auditMode, subagentAudit, unitNames }) => ({
+  mode: auditMode,
+  subagentAudit,
+  units: [...unitNames],
+})
+
+/**
+ * 断点继续时判断运行记录的审计范围是否已与任务当前设置不一致。
+ * 新记录优先用 progress.scope 精确比对；旧记录没有 scope 时按类型明细、
+ * 已完成名单与总数推断。
+ */
+function isResumeScopeChanged(stored, scope) {
+  const saved = stored.scope && typeof stored.scope === 'object' ? stored.scope : null
+  if (saved) {
+    const units = Array.isArray(saved.units)
+      ? saved.units.filter(name => typeof name === 'string' && name)
+      : []
+    return saved.mode !== scope.auditMode
+      || Boolean(saved.subagentAudit) !== scope.subagentAudit
+      || !sameScopeNames(units, scope.unitNames)
+  }
+  const storedTypes = Array.isArray(stored.types) ? stored.types : []
+  const storedDoneTypes = Array.isArray(stored.doneTypes)
+    ? stored.doneTypes.filter(name => typeof name === 'string' && name)
+    : []
+  const typeNames = storedTypes.map(type => type?.name).filter(name => typeof name === 'string' && name)
+  if ((typeNames.length > 0) !== scope.subagentAudit) return true
+  if (storedDoneTypes.some(name => !scope.unitNames.includes(name))) return true
+  if (typeNames.length > 0) return !sameScopeNames(typeNames, scope.unitNames)
+  const storedTotal = Number(stored.total) || 0
+  return storedTotal > 0 && storedTotal !== scope.unitNames.length
+}
+
 /** 精简输出纪律：避免把单轮输出预算耗在复述和过程描述上。 */
-const CONCISE_OUTPUT_RULES = `# 输出纪律（必须遵守）
-- 每次回复只输出当前步骤的必要结论，保持简短。
-- 禁止在回复中粘贴大段源码、文件内容或命令输出；引用代码时只给相对路径、行号和必要的最多 20 行片段。
-- 调用工具前最多用一句话说明目的，不要展开推导过程或逐条解释思路。
-- 分析结论用要点列表；没有新发现时一句话说明即可。
-- 报告、清单、PoC 等长内容写入文件或通过 \`code_audit_*\` 工具提交，不要整段粘贴到对话。`
+const CONCISE_OUTPUT_RULES = `# 输出纪律
+- 回复简洁，只给当前步骤结论；不粘贴大段源码/输出，引用只给相对路径、行号与必要的最多 20 行片段。
+- 调用工具前最多一句话说明目的，不展开推导；结论用要点列表。
+- 长报告、清单、PoC 写入文件或用 \`code_audit_*\` 工具提交。`
 
 /** Skill 模式同样保持简短，但 Skill 要求的文件产出不能省略。 */
-const SKILL_CONCISE_OUTPUT_RULES = `# 输出纪律（在不违反 Skill 要求的前提下）
-- Skill 要求的文件产出照常写入文件；对话中只做简短的进度和结论汇报。
-- 每次回复只输出当前步骤的必要结论。
-- 禁止在回复中粘贴大段源码；引用代码时只给相对路径、行号和必要的最多 20 行片段。
-- 调用工具前最多用一句话说明目的，不要展开推导过程。
-- 没有新发现时一句话说明即可。`
+const SKILL_CONCISE_OUTPUT_RULES = `# 输出纪律（不违反 Skill 要求）
+- Skill 要求的文件照常写入；对话只做简短进度与结论汇报。
+- 不粘贴大段源码，引用只给相对路径、行号与必要片段；调用工具前最多一句话说明目的。`
 
 /** Drives audit runs by creating isolated DSH agent sessions. */
 export class AuditRunner {
@@ -75,6 +111,7 @@ export class AuditRunner {
           stage: '意外中断',
           note: '插件重启导致审计中断，可断点继续',
           retry: null,
+          retryAttempt: null,
           updatedAt: nowIso(),
         },
       })
@@ -105,7 +142,24 @@ export class AuditRunner {
     for (const entry of this.paused.values()) {
       if (entry.sessionId) ids.add(entry.sessionId)
     }
+    // 意外中断/失败但可断点继续的运行，其会话被归档或删除后会导致「断点继续」失效。
+    if (typeof this.store.resumableSessionIds === 'function') {
+      for (const sessionId of this.store.resumableSessionIds()) ids.add(sessionId)
+    }
     return ids
+  }
+
+  /** Enabled global prompts applicable to the current audit mode. */
+  applicableGlobalPrompts(auditMode) {
+    const mode = auditMode === 'skill' ? 'skill' : 'prompts'
+    if (typeof this.store.enabledGlobalPromptsForMode === 'function') {
+      return this.store.enabledGlobalPromptsForMode(mode)
+    }
+    if (typeof this.store.listGlobalPrompts === 'function') {
+      return this.store.listGlobalPrompts({ enabledOnly: true })
+        .filter(item => item && (item.audit_mode === mode || item.audit_mode === 'both'))
+    }
+    return []
   }
 
   limit() {
@@ -144,6 +198,8 @@ export class AuditRunner {
     promptNames,
     progress,
     typeStates = null,
+    donePrompts = [],
+    doneBaseline = 0,
     createUserMessage,
     summary = '',
     conciseOutput = true,
@@ -175,11 +231,16 @@ export class AuditRunner {
       nudges: 0,
       summaryNudges: 0,
       retries: 0,
+      // 失败重启次数上限，用于耗尽后写明「已用尽（n/limit 次）」。
+      retryLimit: 0,
       createUserMessage,
       error: null,
       progressTimer: null,
       promptNames,
-      donePrompts: [],
+      donePrompts,
+      // 旧运行记录没有 doneTypes 时，用已落库的完成数作为基线；
+      // 否则 donePrompts 已精确还原，基线保持 0 以免重复计数。
+      doneBaseline,
       auditMode,
       subagentAudit,
       // Skill 模式没有自己的类型清单，但 Skill 也可能派生子 agent，同样需要监控。
@@ -201,13 +262,13 @@ export class AuditRunner {
   async prepareAgentEnv(task) {
     const selection = this.resolveSelection(task)
     if (!selection.provider || !selection.model) {
-      throw new Error('未选择模型：请在 DSH 设置中配置默认模型，或编辑任务选择模型后重试')
+      throw runnerError('未选择模型：请在 DSH 设置中配置默认模型，或编辑任务选择模型后重试')
     }
     const llm = await import('@deepseek-ai/dsh-llm')
     const createUserMessage = llm.createUserMessage
-    if (typeof createUserMessage !== 'function') throw new Error('当前 DSH 版本缺少 createUserMessage')
+    if (typeof createUserMessage !== 'function') throw runnerError('当前 DSH 版本缺少 createUserMessage')
     const agents = this.ctx.get('agents') ?? this.ctx.agents
-    if (!agents) throw new Error('当前 DSH 运行环境未启用 Agent 服务')
+    if (!agents) throw runnerError('当前 DSH 运行环境未启用 Agent 服务')
     const presets = this.ctx.get?.('agentPresets')
     const agentOptions = { provider: selection.provider, model: selection.model }
     if (selection.reasoningEffort) agentOptions.reasoningEffort = selection.reasoningEffort
@@ -1179,12 +1240,18 @@ export class AuditRunner {
     }
     entry.quietChecked = false
     const limit = RetryCount(this.store.getSetting('llmRetryCount', this.config.llmRetryCount ?? 3))
+    entry.retryLimit = limit
     if (entry.retries >= limit) {
       // 次数用尽后不再立即收尾：先确认主对话与子 agent 都已失败或结束，
       // 仍未完成才进入「意外中断」的未完成检查收尾。
       entry.retryExhausted = true
       entry.retryExhaustedKind = truncated ? 'truncated' : interrupted ? 'interrupted' : 'failed'
       entry.retryExhaustedError = error
+      // 立即清掉等待/执行中的次数展示，避免耗尽收尾期间残留旧的 retry 信息。
+      entry.progress.retry = null
+      entry.progress.retryAttempt = null
+      entry.progress.updatedAt = nowIso()
+      this.persistProgress(runId)
       this.settleRetriesExhausted(runId, entry, {
         interrupted,
         error: interrupted ? undefined : error,
@@ -1200,6 +1267,7 @@ export class AuditRunner {
     entry.progress.stage = truncated ? '等待续跑' : interrupted ? '等待自动继续' : '等待失败重启'
     entry.progress.note = `${delay > 0 ? `${delay} 分钟后` : '立即'}${label}（第 ${next}/${limit} 次）：${clip(error, 160)}`
     entry.progress.retry = { attempt: next, limit, at: retryAt, reason: clip(error, 200), interrupted, truncated }
+    entry.progress.retryAttempt = null
     entry.progress.percent = Math.max(entry.progress.percent ?? 0, 10)
     this.persistProgress(runId)
     entry.retryTimer = setTimeout(async () => {
@@ -1232,11 +1300,16 @@ export class AuditRunner {
       // 30 秒静默确认：宿主恢复轮次可能启动较慢，确认窗口内没有新的
       // 轮次或错误后才真正投递，避免消息被排进待发送队列。
       const action = truncated ? '续跑' : interrupted ? '继续' : '重启'
+      const confirmMs = this.retryConfirmMs()
+      // 排期时间已到，改为显示确认窗口结束后的预计发送时间，避免界面显示已过去的时间。
+      if (current.progress.retry) {
+        current.progress.retry = { ...current.progress.retry, at: new Date(Date.now() + confirmMs).toISOString() }
+      }
       current.progress.stage = `${action}确认`
-      current.progress.note = `等待 30 秒，确认主对话没有自行${action}`
+      current.progress.note = `等待 ${Math.max(1, Math.round(confirmMs / 1000))} 秒，确认主对话没有自行${action}`
       this.persistProgress(runId)
       await new Promise(resolve => {
-        const timer = setTimeout(resolve, this.retryConfirmMs())
+        const timer = setTimeout(resolve, confirmMs)
         timer.unref?.()
       })
       if (this.active.get(runId) !== current) return
@@ -1282,6 +1355,8 @@ export class AuditRunner {
       current.error = null
       current.maxTokens = false
       current.progress.retry = null
+      // 重试执行期间保留本次是第几次重启，避免后续进度上报覆盖 note 后看不到次数。
+      current.progress.retryAttempt = { attempt: next, limit, interrupted, truncated }
       current.progress.stage = '继续审计'
       current.progress.note = `${label}第 ${next}/${limit} 次（上次原因：${clip(error, 120)}）`
       this.persistProgress(runId)
@@ -1323,6 +1398,7 @@ export class AuditRunner {
         return
       }
       entry.progress.retry = null
+      entry.progress.retryAttempt = null
       // 子 agent 仍在运行时不收尾，等它们全部失败或结束再重新判定。
       if (entry.monitorChildren || entry.children?.size) {
         await this.refreshChildren(runId)
@@ -1414,7 +1490,12 @@ export class AuditRunner {
       : ''
     // 输出截断只需要接着写，不能重置类型状态，否则会重复派发仍在运行的子 agent。
     if (truncated) return `${base}${concise}`
-    if (!entry.subagentAudit || !entry.typeStates) return `${base}${concise}`
+    if (!entry.subagentAudit || !entry.typeStates) {
+      const promptHint = entry.auditMode === 'skill'
+        ? ''
+        : ' 继续前先调用 code_audit_get_prompt 读取尚未完成类型的提示词，以配置的漏洞提示词为主要审计依据。'
+      return `${base}${promptHint}${concise}`
+    }
     const pending = []
     entry.nudges = 0
     for (const [name, type] of entry.typeStates) {
@@ -1428,7 +1509,7 @@ export class AuditRunner {
     if (pending.length === 0) return `${base}${concise}`
     return `${base}
 
-主对话已重启，请重新为以下所有未完成类型创建前台子 agent 继续审计：${pending.join('、')}。已标记「审计失败」的类型不再重试。${concise}`
+主对话已重启，请重新为以下所有未完成类型创建前台子 agent 继续审计：${pending.join('、')}。已标记「审计失败」的类型不再重试；创建每个子 agent 前先调用 code_audit_get_prompt 读取对应提示词，并将其正文或核心要点（以及全局审计提示词的要求，如有）写入子 agent 指令，可结合自身思考补充。${concise}`
   }
 
 
@@ -1457,13 +1538,18 @@ export class AuditRunner {
   /** Start a run for a task. Returns the run record. */
   async start(taskId, trigger = 'manual') {
     const task = this.store.getTask(taskId)
-    if (!task) throw new Error('审计任务不存在')
-    if (!task.repo_path) throw new Error('审计任务缺少代码目录')
-    if (this.isRunning(taskId)) throw new Error('该任务已有正在运行的审计')
-    if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
-    // Starting again after a pause/interruption begins a brand new conversation.
-    this.discardPaused(taskId)
-    this.discardInterrupted(taskId)
+    if (!task) throw runnerError('审计任务不存在', 404)
+    if (!task.repo_path) throw runnerError('审计任务缺少代码目录')
+    if (this.isRunning(taskId)) {
+      const error = runnerError('该任务已有正在运行的审计', 409)
+      error.retryable = true
+      throw error
+    }
+    if (this.active.size >= this.limit()) {
+      const error = runnerError('已达到最大并发审计数，请稍后再试', 409)
+      error.retryable = true
+      throw error
+    }
 
     const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
     const skill = auditMode === 'skill'
@@ -1473,10 +1559,10 @@ export class AuditRunner {
       ? []
       : task.prompt_ids.map(id => this.store.getPrompt(id)).filter(prompt => prompt && prompt.enabled)
     if (auditMode === 'skill') {
-      if (!skill) throw new Error('任务选择的审计 Skill 不存在，请编辑任务重新选择')
-      if (!skill.enabled) throw new Error(`审计 Skill 已禁用：${skill.name}`)
+      if (!skill) throw runnerError('任务选择的审计 Skill 不存在，请编辑任务重新选择')
+      if (!skill.enabled) throw runnerError(`审计 Skill 已禁用：${skill.name}`)
     } else if (selectedPrompts.length === 0) {
-      throw new Error('请先为任务选择至少一条启用的漏洞审计提示词')
+      throw runnerError('请先为任务选择至少一条启用的漏洞审计提示词')
     }
     const auditUnits = auditMode === 'skill' ? 1 : selectedPrompts.length
     const unitNames = auditMode === 'skill' ? [skill.name] : selectedPrompts.map(prompt => prompt.name)
@@ -1484,6 +1570,14 @@ export class AuditRunner {
     // work on its own, which the runner monitors separately.
     const subagentAudit = auditMode === 'prompts' && Boolean(task.subagent_audit)
     const subagentConfig = this.subagentConfig()
+    const globalPrompts = this.applicableGlobalPrompts(auditMode)
+
+    // 先完成模型等环境校验，再改动任何运行/暂停状态，避免失败时破坏原有的可继续会话。
+    const { createUserMessage, agents, presets, agentOptions, setup } = await this.prepareAgentEnv(task)
+    // 记录启动前的任务状态；初始化失败时暂停/中断/失败状态需要保留，不能被覆盖。
+    const previousStatus = task.status
+    const preservePreviousStatus = this.paused.has(taskId)
+      || ['paused', 'interrupted', 'failed'].includes(previousStatus)
 
     const run = this.store.createRun(taskId, trigger)
     const sessionId = randomUUID()
@@ -1496,18 +1590,26 @@ export class AuditRunner {
         data: { runId: run.id, taskId, taskName: task.name, repoPath: task.repo_path, trigger },
       })}\n`,
     )
-    this.store.updateRun(run.id, { session_id: sessionId, trajectory_path: trajectoryPath })
-    this.store.updateTask(taskId, { status: 'running', last_run_at: nowIso() })
 
     let handle
+    let discardedOld = false
+    let started = false
     try {
-      const { createUserMessage, agents, presets, agentOptions, setup } = await this.prepareAgentEnv(task)
       handle = await agents.create({
         sessionId,
         meta: { cwd: task.repo_path, ...(presets ? { agentPreset: presets.defaultId } : {}) },
         agentOptions,
         setup,
       })
+      // Starting again after a pause/interruption begins a brand new conversation.
+      // 只有新会话创建成功后才丢弃旧会话，失败时旧会话仍可继续。
+      this.discardPaused(taskId)
+      this.discardInterrupted(taskId)
+      discardedOld = true
+      // 会话创建成功后再落库，避免初始化失败记录被界面误判为可断点继续。
+      this.store.updateRun(run.id, { session_id: sessionId, trajectory_path: trajectoryPath })
+      this.store.updateTask(taskId, { status: 'running', last_run_at: nowIso(), schedule_error: '' })
+      started = true
       const entry = this.buildEntry({
         handle,
         taskId,
@@ -1522,6 +1624,7 @@ export class AuditRunner {
         conciseOutput: task.concise_output !== false,
         progress: {
           percent: 5,
+          scope: scopeSnapshot({ auditMode, subagentAudit, unitNames }),
           stage: '初始化',
           note: '已创建审计会话，等待 Agent 开始',
           prompt: '',
@@ -1556,8 +1659,8 @@ export class AuditRunner {
         content: [{
           type: 'text',
           text: auditMode === 'skill'
-            ? buildSkillAuditPrompt(task, skill, skillMirror)
-            : buildAuditPrompt(task, selectedPrompts, { subagentAudit, subagentConfig }),
+            ? buildSkillAuditPrompt(task, skill, skillMirror, globalPrompts)
+            : buildAuditPrompt(task, selectedPrompts, { subagentAudit, subagentConfig, globalPrompts }),
         }],
         source: { kind: 'user' },
       })
@@ -1589,6 +1692,7 @@ export class AuditRunner {
         error: String(error?.message ?? error),
         progress: {
           percent: 0,
+          scope: scopeSnapshot({ auditMode, subagentAudit, unitNames }),
           stage: '失败',
           note: clip(error?.message ?? error, 300),
           done: 0,
@@ -1599,7 +1703,10 @@ export class AuditRunner {
           updatedAt: nowIso(),
         },
       })
-      this.store.updateTask(taskId, { status: 'failed' })
+      // 新会话尚未创建成功且仍有旧的可继续会话时，保留任务原来的暂停/中断状态。
+      if (started || discardedOld || !preservePreviousStatus) {
+        this.store.updateTask(taskId, { status: 'failed' })
+      }
       throw error
     }
 
@@ -1630,6 +1737,12 @@ export class AuditRunner {
     if (entry.retryTimer) {
       clearTimeout(entry.retryTimer)
       entry.retryTimer = null
+      // 等待续跑期间宿主可能已自行恢复主对话，当前轮次同样要中断。
+      try {
+        entry.handle.agent.cancel({ kind: 'user' })
+      } catch {
+        // ignore
+      }
       entry.stopChildren.then(
         () => this.finish(runId, { paused: true }),
         () => this.finish(runId, { paused: true }),
@@ -1644,6 +1757,23 @@ export class AuditRunner {
     this.scheduleForceFinish(entry, runId, { paused: true }, 8000)
   }
 
+  /** 任务当前的审计范围：提示词 / Skill 模式、类型名称与多子 agent 开关。 */
+  taskScope(task) {
+    const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
+    const skill = auditMode === 'skill' && task.skill_id ? this.store.getSkill(task.skill_id) : undefined
+    const selectedPrompts = auditMode === 'skill'
+      ? []
+      : task.prompt_ids.map(id => this.store.getPrompt(id)).filter(prompt => prompt && prompt.enabled)
+    return {
+      auditMode,
+      skill,
+      selectedPrompts,
+      unitNames: auditMode === 'skill' ? (skill ? [skill.name] : []) : selectedPrompts.map(prompt => prompt.name),
+      subagentAudit: auditMode === 'prompts' && Boolean(task.subagent_audit),
+      valid: auditMode === 'skill' ? Boolean(skill) : selectedPrompts.length > 0,
+    }
+  }
+
   /** Continue a paused or interrupted run, reusing the original session. */
   async resume(runId) {
     const entry = this.paused.get(runId)
@@ -1653,7 +1783,24 @@ export class AuditRunner {
 
   /** Continue a paused run that still has its live agent in memory. */
   resumePaused(runId, entry) {
-    if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
+    if (this.active.size >= this.limit()) {
+      const error = runnerError('已达到最大并发审计数，请稍后再试', 409)
+      error.retryable = true
+      throw error
+    }
+    // 暂停期间任务可能被编辑；审计范围与暂停时不一致时不能直接续跑，
+    // 否则进度总数、类型匹配和覆盖范围会与本次运行不一致。
+    const task = this.store.getTask(entry.taskId)
+    if (!task) throw runnerError('审计任务不存在', 404)
+    const scope = this.taskScope(task)
+    if (!scope.valid) {
+      throw runnerError('审计范围已变更（Skill 或提示词缺失），无法继续，请点击「重新开始」从头审计', 409)
+    }
+    if (scope.auditMode !== entry.auditMode ||
+      scope.subagentAudit !== entry.subagentAudit ||
+      !sameScopeNames(scope.unitNames, entry.promptNames)) {
+      throw runnerError('审计范围已变更（提示词、Skill 或多子 agent 模式与暂停时不一致），无法继续，请点击「重新开始」从头审计', 409)
+    }
     this.paused.delete(runId)
     this.sessionRuns.set(entry.sessionId, runId)
     this.active.set(runId, entry)
@@ -1677,8 +1824,14 @@ export class AuditRunner {
     entry.nudges = 0
     entry.summaryNudges = 0
     entry.progress.retry = null
+    entry.progress.retryAttempt = null
     entry.progress.stage = '继续审计'
     entry.progress.note = '已从暂停点继续'
+    entry.progress.scope = scopeSnapshot({
+      auditMode: entry.auditMode,
+      subagentAudit: entry.subagentAudit,
+      unitNames: entry.promptNames,
+    })
     entry.progress.updatedAt = nowIso()
     this.store.updateRun(runId, { status: 'running', finished_at: null, error: null, progress: entry.progress })
     this.store.updateTask(entry.taskId, { status: 'running' })
@@ -1687,9 +1840,12 @@ export class AuditRunner {
     const skillHint = entry.auditMode === 'skill'
       ? '请检查是否还有未完成的子 agent 工作；如有，请重新创建子 agent 执行。'
       : ''
+    const promptHint = entry.auditMode === 'skill'
+      ? ''
+      : ' 审计或重建子 agent 前先调用 code_audit_get_prompt 读取对应类型提示词，将其正文或核心要点（以及全局审计提示词的要求，如有）纳入审计或子 agent 指令，可结合自身思考补充；子 agent 无需读取提示词。'
     const resumeText = `继续。上一次审计被用户暂停，请从中断处继续完成剩余的审计工作，不要重复已经完成的部分。${
       remaining.length ? `以下类型尚未完成，请为它们重新创建子 agent：${remaining.join('、')}。` : skillHint
-    }`
+    }${promptHint}`
     try {
       entry.handle.agent.followup(entry.createUserMessage({
         content: [{ type: 'text', text: resumeText }],
@@ -1710,26 +1866,37 @@ export class AuditRunner {
    */
   async resumeInterrupted(runId) {
     const run = this.store.getRun(runId)
-    if (!run) throw new Error('运行记录不存在')
+    if (!run) throw runnerError('运行记录不存在', 404)
     if (run.status !== 'interrupted' && run.status !== 'failed') {
-      throw new Error('只有意外中断或失败的运行支持断点继续')
+      throw runnerError('只有意外中断或失败的运行支持断点继续')
     }
-    if (!run.session_id) throw new Error('该运行没有可恢复的审计会话，请重新运行')
-    if (this.active.size >= this.limit()) throw new Error('已达到最大并发审计数，请稍后再试')
+    if (!run.session_id) throw runnerError('该运行没有可恢复的审计会话，请重新运行')
+    if (this.active.size >= this.limit()) {
+      const error = runnerError('已达到最大并发审计数，请稍后再试', 409)
+      error.retryable = true
+      throw error
+    }
     const task = this.store.getTask(run.task_id)
-    if (!task) throw new Error('审计任务不存在')
-    if (this.isRunning(task.id)) throw new Error('该任务已有正在运行的审计，请先等待或取消')
-
-    const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
-    const skill = auditMode === 'skill' && task.skill_id ? this.store.getSkill(task.skill_id) : undefined
-    const selectedPrompts = auditMode === 'skill'
-      ? []
-      : task.prompt_ids.map(id => this.store.getPrompt(id)).filter(prompt => prompt && prompt.enabled)
-    if (auditMode === 'skill' ? !skill : selectedPrompts.length === 0) {
-      throw new Error('审计范围已变更（Skill 或提示词缺失），无法断点继续，请重新运行')
+    if (!task) throw runnerError('审计任务不存在', 404)
+    if (this.isRunning(task.id)) {
+      const error = runnerError('该任务已有正在运行的审计，请先等待或取消', 409)
+      error.retryable = true
+      throw error
     }
-    const unitNames = auditMode === 'skill' ? [skill.name] : selectedPrompts.map(prompt => prompt.name)
-    const subagentAudit = auditMode === 'prompts' && Boolean(task.subagent_audit)
+
+    const scope = this.taskScope(task)
+    const { auditMode, unitNames, subagentAudit } = scope
+    if (!scope.valid) {
+      throw runnerError('审计范围已变更（Skill 或提示词缺失），无法断点继续，请点击「重新开始」从头审计', 409)
+    }
+    const stored = run.progress ?? {}
+    if (isResumeScopeChanged(stored, scope)) {
+      throw runnerError('审计范围已变更（提示词、Skill 或多子 agent 模式与中断时不一致），无法断点继续，请点击「重新开始」从头审计', 409)
+    }
+    const storedTypes = Array.isArray(stored.types) ? stored.types : []
+    const storedDoneTypes = Array.isArray(stored.doneTypes)
+      ? stored.doneTypes.filter(name => typeof name === 'string' && name)
+      : []
 
     const { createUserMessage, agents, agentOptions, setup } = await this.prepareAgentEnv(task)
     let handle
@@ -1755,7 +1922,7 @@ export class AuditRunner {
     }
     if (!handle) {
       if (typeof agents.resume !== 'function') {
-        throw new Error('当前 DSH 版本不支持断点继续，请重新运行')
+        throw runnerError('当前 DSH 版本不支持断点继续，请重新运行')
       }
       // A retained handle that was just evicted may still be closing; the
       // write handle is released asynchronously, so retry that specific case.
@@ -1770,10 +1937,10 @@ export class AuditRunner {
         } catch (error) {
           const message = String(error?.message ?? error)
           if (!message.includes('active write handle')) {
-            throw new Error(`原审计会话无法恢复：${message}`)
+            throw runnerError(`原审计会话无法恢复：${message}`)
           }
           if (attempt === 2) {
-            throw new Error(
+            throw runnerError(
               '原审计会话无法恢复：会话仍被另一个活跃窗口占用（例如正在 DSH 对话页打开），请先关闭该会话后重试',
             )
           }
@@ -1782,16 +1949,17 @@ export class AuditRunner {
       }
     }
 
-    const stored = run.progress ?? {}
-    const storedTypes = Array.isArray(stored.types) ? stored.types : []
     const failedRun = run.status === 'failed'
     const progress = {
       ...stored,
+      // 旧记录恢复时补写范围快照，后续继续时可精确检测任务设置变更。
+      scope: scopeSnapshot({ auditMode, subagentAudit, unitNames }),
       stage: '继续审计',
       note: failedRun
         ? '已从失败点继续，正在原会话恢复审计'
         : '已从意外中断点继续，正在原会话恢复审计',
       retry: null,
+      retryAttempt: null,
       updatedAt: nowIso(),
     }
     const entry = this.buildEntry({
@@ -1803,6 +1971,10 @@ export class AuditRunner {
       promptNames: unitNames.length ? unitNames : storedTypes.map(type => type?.name).filter(Boolean),
       createUserMessage,
       summary: stored.summarySubmitted ? (run.summary ?? '') : '',
+      // 已完成类型名单随 progress 落库，断点继续时精确还原；缺失部分（旧记录或
+      // 运行模式变更）用已落库完成数补齐为基线，保证完成数不回退。
+      donePrompts: storedDoneTypes,
+      doneBaseline: Math.max(0, (Number(stored.done) || 0) - storedDoneTypes.length),
       typeStates: subagentAudit
         ? new Map(storedTypes
           .filter(type => type?.name)
@@ -1831,9 +2003,12 @@ export class AuditRunner {
     const conciseHint = task.concise_output !== false
       ? '\n回复保持简短：不要复述代码或工具结果，只汇报当前进度和下一步，长内容写入文件。'
       : ''
+    const promptHint = entry.auditMode === 'skill'
+      ? ''
+      : ' 审计或重建子 agent 前先调用 code_audit_get_prompt 读取对应类型提示词，将其正文或核心要点（以及全局审计提示词的要求，如有）纳入审计或子 agent 指令，可结合自身思考补充；子 agent 无需读取提示词。'
     const resumeText = `继续。${reason}请先核对已经完成的部分，再从断点继续，不要重复已完成的工作。${
       remaining.length ? `以下类型尚未完成，请为它们重新创建子 agent：${remaining.join('、')}。` : skillHint
-    }全部完成后必须调用 code_audit_submit_summary 提交本次审计总结。${conciseHint}`
+    }${promptHint}全部完成后必须调用 code_audit_submit_summary 提交本次审计总结。${conciseHint}`
     try {
       handle.agent.followup(createUserMessage({
         content: [{ type: 'text', text: resumeText }],
@@ -1868,6 +2043,7 @@ export class AuditRunner {
           stage: '已取消',
           note: '已重新开始，原意外中断运行已作废',
           retry: null,
+          retryAttempt: null,
           updatedAt: nowIso(),
         },
       })
@@ -1895,6 +2071,7 @@ export class AuditRunner {
           ...entry.progress,
           stage: '已取消',
           note: '暂停后重新运行，已替换为新的审计会话',
+          retryAttempt: null,
           updatedAt: nowIso(),
         },
       })
@@ -1932,6 +2109,12 @@ export class AuditRunner {
     if (entry.retryTimer) {
       clearTimeout(entry.retryTimer)
       entry.retryTimer = null
+      // 等待续跑期间宿主可能已自行恢复主对话，取消时同样要中断当前轮次。
+      try {
+        entry.handle.agent.cancel({ kind: 'user' })
+      } catch {
+        // ignore
+      }
       entry.stopChildren.then(
         () => this.finish(runId, { cancelled: true }),
         () => this.finish(runId, { cancelled: true }),
@@ -2023,6 +2206,7 @@ export class AuditRunner {
           entry.retryExhaustedError = null
           entry.error = null
           entry.progress.retry = null
+          entry.progress.retryAttempt = null
           entry.progress.stage = '继续审计'
           entry.progress.note = '主对话已恢复，已取消过期的自动续跑'
           this.persistProgress(runId)
@@ -2082,19 +2266,26 @@ export class AuditRunner {
     const label = matched || rawName
     const type = matched && entry.typeStates ? entry.typeStates.get(matched) : undefined
     const status = input.status === 'done' ? 'done' : input.status === 'failed' ? 'failed' : 'started'
+    // 两次子 agent 均失败后该类型已最终失败，后续 done 上报不能再覆盖它的状态。
+    const finalFailed = Boolean(type?.final)
 
     if (status === 'done') {
-      if (matched && !entry.donePrompts.includes(matched)) entry.donePrompts.push(matched)
-      if (type) {
+      if (matched && !finalFailed && !entry.donePrompts.includes(matched)) entry.donePrompts.push(matched)
+      if (type && !finalFailed) {
         type.status = 'done'
         type.note = clip(input.note, 200)
       }
       this.syncTypes(entry)
-      progress.percent = Math.min(95, 10 + Math.round((progress.done / Math.max(progress.total, 1)) * 80))
-      progress.stage = progress.done >= progress.total ? '汇总' : '类型审计'
+      // 进度只增不减：汇总 / Skill 报告已把百分比抬到 95 / 98 时，补报的 done 不能让它回退。
+      const derived = Math.min(95, 10 + Math.round((progress.done / Math.max(progress.total, 1)) * 80))
+      progress.percent = Math.max(Number(progress.percent) || 0, derived)
+      const auditStage = entry.auditMode === 'skill' ? 'Skill 审计' : '类型审计'
+      progress.stage = progress.done >= progress.total ? '汇总' : auditStage
       progress.prompt = progress.done >= progress.total ? '' : label
       progress.note = clip(input.note, 200) ||
-        (progress.done >= progress.total ? '全部类型审计完成，正在生成总结' : `已完成：${label}`)
+        (progress.done >= progress.total
+          ? (entry.auditMode === 'skill' ? '全部 Skill 审计完成，正在生成总结' : '全部类型审计完成，正在生成总结')
+          : finalFailed ? `该类型已标记审计失败：${label}` : `已完成：${label}`)
     } else if (status === 'failed') {
       if (type) {
         // The main conversation retries a failed sub-agent once on its own;
@@ -2103,14 +2294,17 @@ export class AuditRunner {
         type.final = true
         type.note = clip(input.note, 200) || '两次子 agent 审计均失败'
       }
-      progress.stage = '类型审计失败'
+      progress.stage = entry.auditMode === 'skill' ? 'Skill 审计失败' : '类型审计失败'
       progress.prompt = label
       progress.note = clip(input.note, 200) || `审计失败：${label}`
       this.syncTypes(entry)
+      // 两次失败的类型已计入完成数，进度条同步前进，避免 done 增长而百分比停滞。
+      const failedDerived = Math.min(95, 10 + Math.round((progress.done / Math.max(progress.total, 1)) * 80))
+      progress.percent = Math.max(Number(progress.percent) || 0, failedDerived)
       if (entry.idleWaiting && !this.hasPendingChildren(entry)) this.recheckIdle(context.runId)
     } else {
       if (type && !type.final) type.status = 'running'
-      progress.stage = '类型审计'
+      progress.stage = entry.auditMode === 'skill' ? 'Skill 审计' : '类型审计'
       progress.prompt = label
       progress.note = clip(input.note, 200) || `正在审计：${label}`
       const base = 10 + Math.round((progress.done / Math.max(progress.total, 1)) * 80)
@@ -2128,14 +2322,25 @@ export class AuditRunner {
       types: progress.types ?? [],
       subagents: progress.subagents ?? null,
       matched: matched ?? null,
-      warning: matched ? null : `未匹配到任务中的类型，可用名称：${entry.promptNames.join('、')}`,
+      warning: !matched
+        ? `未匹配到任务中的类型，可用名称：${entry.promptNames.join('、')}`
+        : (status === 'done' && finalFailed ? `类型「${label}」已被标记为审计失败，done 上报已忽略` : null),
     }
   }
 
   /** Mirror the type state machine into the persisted progress payload. */
   syncTypes(entry) {
-    if (!entry.typeStates) return
     const progress = entry.progress
+    if (!entry.typeStates) {
+      // 单 agent 模式没有类型状态机：完成数 = 历史基线 + 本次上报的 done 类型数。
+      // 断点继续时 donePrompts 由 doneTypes 精确还原，基线为 0；旧记录退回用已落库的完成数。
+      progress.done = Math.min(
+        Number(progress.total) || Number.POSITIVE_INFINITY,
+        (Number(entry.doneBaseline) || 0) + entry.donePrompts.length,
+      )
+      progress.doneTypes = [...entry.donePrompts]
+      return
+    }
     const values = [...entry.typeStates.values()]
     if (entry.subagentAudit) {
       progress.types = values.map(item => ({
@@ -2146,11 +2351,18 @@ export class AuditRunner {
       }))
     }
     // Types marked as failed after both attempts count as finished work.
-    progress.done = Math.max(
-      entry.donePrompts.length,
-      values.filter(item => item.status === 'done' || item.final).length,
+    // 断点继续时 typeStates 由历史记录重建，若缺少类型明细，这里用已落库的
+    // done 兜底，避免首个上报把完成数清零；同时不超过 total。
+    progress.done = Math.min(
+      Number(progress.total) || Number.POSITIVE_INFINITY,
+      Math.max(
+        Number(progress.done) || 0,
+        entry.donePrompts.length,
+        values.filter(item => item.status === 'done' || item.final).length,
+      ),
     )
     progress.failedTypes = values.filter(item => item.final).map(item => item.name)
+    progress.doneTypes = [...entry.donePrompts]
     this.recountSubagents(entry)
   }
 
@@ -2159,6 +2371,17 @@ export class AuditRunner {
     const sessionId = agent?.session?.id
     if (!sessionId) return undefined
     const runId = this.sessionRuns.get(sessionId)
+    if (!runId) return undefined
+    const run = this.store.getRun(runId)
+    if (!run || run.status !== 'running') return undefined
+    return { runId, taskId: run.task_id }
+  }
+
+  /** Resolve the owning run for a main or child audit session (prompt lookup scope). */
+  contextForAgentOrChild(agent) {
+    const sessionId = agent?.session?.id
+    if (!sessionId) return undefined
+    const runId = this.sessionRuns.get(sessionId) ?? this.childRuns.get(sessionId)
     if (!runId) return undefined
     const run = this.store.getRun(runId)
     if (!run || run.status !== 'running') return undefined
@@ -2175,12 +2398,23 @@ export class AuditRunner {
     const lineStart = Number.isFinite(Number(input.line_start)) ? Number(input.line_start) : null
     const lineEnd = Number.isFinite(Number(input.line_end)) ? Number(input.line_end) : lineStart
     const skill = task.audit_mode === 'skill' && task.skill_id ? this.store.getSkill(task.skill_id) : undefined
-    const prompt = skill
-      ? undefined
-      : input.prompt_name
-        ? this.store.getPromptByName(input.prompt_name)
-        : undefined
-    const promptId = skill ? null : prompt?.id ?? task.prompt_ids[0] ?? null
+    const requestedName = String(input.prompt_name ?? '').trim()
+    // 只在任务当前选择且启用的提示词范围内匹配，避免归到任务之外或已禁用的提示词。
+    const promptCandidates = skill
+      ? []
+      : (task.prompt_ids ?? [])
+        .map(promptId => this.store.getPrompt(promptId))
+        .filter(candidate => candidate && candidate.enabled !== false)
+    let prompt = !skill && requestedName
+      ? promptCandidates.find(candidate => candidate.name === requestedName)
+      : undefined
+    if (!skill && requestedName && !prompt) {
+      // 名称写法有差异（空格、标点、大小写）时按归一化名称在任务范围内再匹配一次。
+      const wanted = normalizePromptName(requestedName)
+      prompt = promptCandidates.find(candidate => normalizePromptName(candidate.name) === wanted)
+    }
+    // 匹配不到时留空（报告中归入未分类），不能兜底归到第一个提示词造成统计失真。
+    const promptId = skill ? null : prompt?.id ?? null
     const skillId = skill?.id ?? null
     const fingerprint = createHash('sha256')
       .update(`${context.taskId}|${filePath}|${lineStart ?? ''}|${title.toLowerCase()}`)
@@ -2233,9 +2467,11 @@ export class AuditRunner {
     const entry = this.active.get(context.runId)
     if (entry) {
       entry.summary = String(summary ?? '')
-      entry.progress.stage = '汇总'
+      // Skill 模式已进入「报告」阶段时保留该阶段，避免提交总结后文案回退。
+      if (entry.progress.stage !== '报告') entry.progress.stage = '汇总'
       entry.progress.percent = Math.max(entry.progress.percent ?? 0, 95)
       entry.progress.note = '已提交审计总结，等待会话结束'
+      entry.progress.prompt = ''
       // Distinguish a formal summary from the assistant text that finish()
       // stores for display, so breakpoint resume does not treat a partial
       // answer as a completed audit.
@@ -2283,12 +2519,39 @@ export class AuditRunner {
           : interrupted
             ? 'interrupted'
             : 'completed'
+    const totalUnits = Number(entry.progress.total) || 0
+    const doneUnits = Math.min(
+      totalUnits || Number.POSITIVE_INFINITY,
+      Math.max(entry.donePrompts.length, entry.progress.done ?? 0),
+    )
+    // 失败/中断收尾时若自动重启次数已用尽，在结论里明确写出用尽情况。
+    const retryKind = entry.retryExhaustedKind
+    const retryLimit = Number(entry.retryLimit) || entry.retries || 0
+    const exhaustedLabel = retryKind === 'truncated'
+      ? '自动续跑'
+      : retryKind === 'interrupted'
+        ? '自动继续'
+        : '失败重启'
+    const exhaustedNote = entry.retryExhausted && (status === 'failed' || status === 'interrupted')
+      ? `${exhaustedLabel}已用尽（${entry.retries}/${retryLimit} 次）`
+      : ''
+    const baseNote = status === 'paused'
+      ? '已暂停，点击「继续」可从中断点继续审计'
+      : status === 'interrupted'
+        ? '主对话已结束但审计未完成，可在原会话断点继续'
+        : failure || (status === 'cancelled' ? '运行已取消' : '审计完成')
     const progress = {
       ...entry.progress,
       retry: null,
-      done: Math.max(entry.donePrompts.length, entry.progress.done ?? 0),
+      retryAttempt: null,
+      // 完成数按实际上报统计；未全部上报完成时不要把进度伪造成 100%。
+      done: doneUnits,
       findings: findingsCount,
-      percent: status === 'completed' ? 100 : entry.progress.percent ?? 0,
+      percent: status === 'completed'
+        ? (totalUnits && doneUnits >= totalUnits
+            ? 100
+            : Math.max(Number(entry.progress.percent) || 0, totalUnits ? Math.min(95, Math.round((doneUnits / totalUnits) * 100)) : 0))
+        : entry.progress.percent ?? 0,
       stage: status === 'paused'
         ? '已暂停'
         : status === 'failed'
@@ -2299,11 +2562,9 @@ export class AuditRunner {
               ? '意外中断'
               : '完成',
       note: clip(
-        status === 'paused'
-          ? '已暂停，点击「继续」可从中断点继续审计'
-          : status === 'interrupted'
-            ? '主对话已结束但审计未完成，可在原会话断点继续'
-            : failure || (status === 'cancelled' ? '运行已取消' : '审计完成'),
+        exhaustedNote
+          ? status === 'failed' ? `${exhaustedNote}：${baseNote}` : `${exhaustedNote}，${baseNote}`
+          : baseNote,
         300,
       ),
       updatedAt: nowIso(),
@@ -2392,6 +2653,7 @@ export class AuditRunner {
             : '已取消',
       note,
       retry: null,
+      retryAttempt: null,
       updatedAt: nowIso(),
     }
     if (progress.subagents) progress.subagents = { ...progress.subagents, running: 0, queued: 0 }
@@ -2533,6 +2795,7 @@ export class AuditRunner {
           stage: '意外中断',
           note: '插件已卸载，审计意外中断，可断点继续',
           retry: null,
+          retryAttempt: null,
           updatedAt: nowIso(),
         },
       })
@@ -2556,6 +2819,7 @@ export class AuditRunner {
           stage: '意外中断',
           note: '插件已卸载，暂停的审计已意外中断，可断点继续',
           retry: null,
+          retryAttempt: null,
           updatedAt: nowIso(),
         },
       })
@@ -2576,6 +2840,12 @@ export class AuditRunner {
 }
 
 /** Auto-continue delay in minutes, clamped to the 24h ceiling. */
+function runnerError(message, status = 400) {
+  const error = new Error(message)
+  error.status = status
+  return error
+}
+
 function RetryMinutes(value) {
   const minutes = Number(value)
   if (!Number.isFinite(minutes) || minutes <= 0) return 0
@@ -2636,125 +2906,99 @@ function extractMessageText(message) {
   return typeof content === 'string' ? content.trim() : ''
 }
 
+/** Compose the mandatory global prompt section for the selected audit mode. */
+function globalPromptSection(globalPrompts, modeLabel) {
+  const entries = (Array.isArray(globalPrompts) ? globalPrompts : [])
+    .filter(item => item && String(item.content ?? '').trim())
+  if (entries.length === 0) return ''
+  const blocks = entries.map((item, index) =>
+    `### ${index + 1}. ${String(item.name ?? '全局提示词').trim()}\n${String(item.content).trim()}`,
+  ).join('\n\n')
+  return `# 全局审计提示词（强制遵守，优先级最高）
+以下全局要求适用于本次${modeLabel}审计任务，必须严格遵守；与漏洞提示词或 Skill 冲突时以本全局要求为准：
+
+${blocks}`
+}
+
 /** Compose the single audit instruction sent to the new agent session. */
 export function buildAuditPrompt(task, prompts, options = {}) {
-  const sections = prompts.map((prompt, index) => {
-    const label = `${index + 1}. ${prompt.name}（分类：${prompt.category || '未分类'}，默认级别：${prompt.default_severity}）`
-    return `### ${label}\n${prompt.content.trim()}`
-  })
+  const typeList = prompts.map((prompt, index) => `${index + 1}. ${prompt.name}`).join('\n')
   const subagentAudit = Boolean(options.subagentAudit)
   const config = options.subagentConfig ?? {}
   const limit = Number(config.maxConcurrent) || 3
   const conciseOutput = task.concise_output !== false
+  const globalSection = globalPromptSection(options.globalPrompts, '漏洞提示词模式')
+  const promptRefLead = subagentAudit
+    ? '创建每个子 agent 前应先调用 `code_audit_get_prompt`（prompt_name=类型名称）读取对应提示词，以配置的漏洞提示词为主要审计依据写入子 agent 指令。'
+    : '审计各类型前应先调用 `code_audit_get_prompt`（prompt_name=类型名称）读取对应提示词，以配置的漏洞提示词为主要审计依据，按其中的检查项与判定标准开展审计。'
   const progressSection = subagentAudit
-    ? `# 子 agent 分工（必须遵守）
-- 本次开启多子 agent 审计：每个漏洞类型单独创建 1 个子 agent 审计，不要由主对话自己逐个类型审计。
-- 使用 DSH 的 \`dsh-tool-subagent\` 工具以**前台**方式创建子 agent（不要使用 run_in_background / continuable 等后台模式），主对话保持运行并等待其返回。
-- 并发上限 ${limit}：同一时间最多同时运行 ${limit} 个子 agent；超出的类型排队。每批子 agent 返回后必须立即创建下一批，直到所有类型都创建过，不要提前结束或提交总结。
-- 每个子 agent 的指令必须写明：只审计指定的那一种漏洞类型、只读访问代码、使用相对路径、返回「发现的问题列表 + 审计结论」，并且**不得调用 code_audit_* 插件工具**（所有上报由主对话统一完成）。${conciseOutput ? '\n- 精简输出已开启：要求每个子 agent 只回传简短的问题列表和结论，不要回传文件全文或大段代码。' : ''}
-- 主对话负责统一上报：创建子 agent 前调用 \`code_audit_report_progress\`，prompt_name 为该类型名称，status 为 started；子 agent 成功返回后再次调用，status 为 done。
-- 子 agent 失败重试由主对话负责：某个类型的子 agent 失败后，立即重新创建该类型的子 agent 重试一次，不要重试其他已完成的类型。
-- 同一类型两次子 agent 均失败时，调用 \`code_audit_report_progress\` 上报该类型 status 为 failed，note 用一句话说明失败原因；该类型在审计报告中会被标记为「审计失败」，不要再次重试。
-- 若主对话自身失败后被重启，请重新为所有未完成类型创建子 agent；已上报「审计失败」的类型不再重试。
-- 全部类型结束后调用 \`code_audit_submit_summary\`，并在总结中列出审计失败的类型。`
-    : `# 审计方式（必须遵守）
-- 本次未开启多子 agent 审计：全部类型由你（主对话）独立完成，禁止创建任何子 agent，禁止使用 \`dsh-tool-subagent\` 或后台 / continuable 会话。
-- 按上面的顺序逐个类型审计，不要跳过。
-- 开始审计某个类型前，调用工具 \`code_audit_report_progress\`，参数 prompt_name 为该类型名称，status 为 started。
-- 完成该类型（无论是否发现问题）后再次调用，status 为 done，note 用一句话说明结果，例如"已检查 12 个文件，未发现符合条件的问题"。
-- 全部类型完成后调用 \`code_audit_submit_summary\`。`
+    ? `# 多子 agent 分工
+- 每个漏洞类型单独创建 1 个前台子 agent（\`dsh-tool-subagent\`，不要后台/continuable），并发上限 ${limit}，主对话等待返回并逐批派发直到所有类型都覆盖；不要自己逐个类型审计。
+- 创建前调用 \`code_audit_report_progress\` 上报该类型 started，返回后上报 done。
+- 创建每个子 agent 前先调用 \`code_audit_get_prompt\` 读取该类型漏洞提示词，将其正文或核心要点${globalSection ? '以及全局审计提示词中适用于子 agent 的审计与输出要求（涉及插件进度 / 漏洞上报 / 总结的工具要求由主对话执行）' : ''}写入子 agent 指令，可再结合自己的思考补充检查；指令需写明：以该类型提示词为主、只审计指定类型、只读代码、相对路径、返回「问题列表 + 结论」、不得调用其他 \`code_audit_*\` 上报工具（上报由主对话统一完成）。子 agent 无需读取提示词。${conciseOutput ? ' 要求子 agent 只回传简短结果。' : ''}
+- 子 agent 失败立即重建该类型重试一次；两次均失败则上报该类型 failed（note 说明原因），不再重试。主对话重启后为未完成类型重建子 agent，不重试已 failed 类型。
+- 全部类型结束后调用 \`code_audit_submit_summary\`，总结中列出审计失败的类型。`
+    : `# 审计方式
+- 全部类型由你独立完成，禁止创建子 agent 或后台/continuable 会话。
+- 按上面顺序逐个类型审计，不跳过；开始时调用 \`code_audit_report_progress\`（prompt_name=类型名称，status=started），完成（无论有无发现）后上报 done 并用一句话说明结果。
+- 全部完成后调用 \`code_audit_submit_summary\`。`
 
-  return `你是一名资深代码安全审计工程师，正在执行一个自动化的代码审计任务。
+  return `你是一名资深代码安全审计工程师，执行自动化代码审计任务。
 
-# 任务信息
-- 任务名称：${task.name}
-- 审计目录：${task.repo_path}
-- 任务说明：${task.description || '（无）'}
+# 任务
+- 名称：${task.name}
+- 目录：${task.repo_path}
+- 说明：${task.description || '（无）'}
 
-# 审计范围约束
-- 只审计下面列出的漏洞类型。未列出的漏洞类型一律不审计、不报告。
-- 必须使用只读方式查看代码，禁止修改、创建、删除仓库中的任何文件，禁止执行会产生副作用的命令。
-- 所有文件路径使用相对审计目录的路径，禁止使用绝对路径。
-- 只报告有明确代码证据的问题；不确定、无法定位到具体代码的猜测不要上报。
+# 约束
+- 只审计下面列出的漏洞类型，范围外类型不审计、不报告。
+- 只读查看代码，禁止修改、创建、删除仓库文件或执行有副作用的命令；路径一律使用相对审计目录的相对路径。
+- 只报告有明确代码证据的问题；不确定或无法定位到具体代码的猜测不上报。
 
-${conciseOutput ? `${CONCISE_OUTPUT_RULES}\n\n` : ''}# 本次启用的漏洞审计提示词
-${sections.join('\n\n')}
+${globalSection ? `${globalSection}\n\n` : ''}${conciseOutput ? `${CONCISE_OUTPUT_RULES}\n\n` : ''}# 本次要审计的漏洞类型
+${typeList}
+
+# 提示词参考
+- ${promptRefLead}
+- 在提示词基础上，也可结合代码实际情况与自己的思考补充检查思路、自由发挥，以发现更多真实漏洞；但仍只审计上面列出的类型。
 
 ${progressSection}
 
-# 上报方式（必须遵守）
-每确认一个漏洞，调用工具 \`code_audit_submit_finding\`，参数含义：
-- title：简短明确的漏洞标题
-- severity：critical / high / medium / low / info 之一
-- category：漏洞分类
-- file_path：相对路径
-- line_start / line_end：证据代码所在行号（整数）
-- code_snippet：关键代码片段（不超过 20 行）
-- description：漏洞成因与影响
-- evidence：可复现的触发路径或数据流（source → sink）
-- recommendation：具体修复建议
-- poc_request：可利用漏洞必须提供 PoC 请求包示例。包含（1）原始 HTTP 请求：请求行、Host、必要的 Cookie/Token/Content-Type 等 Header、Body；（2）一条把同一请求写成可直接执行的 curl 命令。仅当漏洞无法通过 HTTP 触发（如本地条件、需依赖内部状态）时留空，并在 evidence 中说明复现步骤。
-- prompt_name：命中的审计提示词名称（例如 "${prompts[0]?.name ?? ''}"）
-
-全部审计完成后，调用工具 \`code_audit_submit_summary\` 输出本次审计总结：已覆盖的漏洞类型、发现数量、未发现问题的类型及原因。
-如果本次没有任何发现，也必须调用 \`code_audit_submit_summary\` 说明"未发现符合条件的问题"，不要直接结束。`
+# 上报
+每确认一个漏洞调用 \`code_audit_submit_finding\`：title、severity（critical/high/medium/low/info）、category、file_path（相对路径）、line_start/line_end、code_snippet（≤20 行）、description（成因与影响）、evidence（触发路径 source→sink）、recommendation（修复建议）、poc_request（可利用漏洞提供原始 HTTP 请求 + 可直接执行的 curl；无法 HTTP 触发可留空并说明复现步骤）、prompt_name（命中的类型名称，如 "${prompts[0]?.name ?? ''}"）。
+全部完成后调用 \`code_audit_submit_summary\` 提交总结：覆盖类型、发现数量、未发现问题的类型及原因；无发现也需提交。`
 }
 
 /** Compose the audit instruction for a task driven by a code audit Skill. */
-export function buildSkillAuditPrompt(task, skill, mirror = null) {
+export function buildSkillAuditPrompt(task, skill, mirror = null, globalPrompts = []) {
   const native = Boolean(mirror?.name)
   const conciseOutput = task.concise_output !== false
+  const globalSection = globalPromptSection(globalPrompts, ' Skill 模式')
+  const hasGlobal = Boolean(globalSection)
   const skillSection = native
-    ? `# Skill 调用（必须遵守）
-本次任务使用 DSH 原生 Skill：/${mirror.name}
-该 Skill 的 SKILL.md 正文由 DSH 加载；其中提到的 references/ 文件请按需读取 ${mirror.dir} 下的对应路径，不要跳过。
-如果 DSH 未自动加载该 Skill，请直接读取 ${join(mirror.dir, 'SKILL.md')} 作为审计规定。`
-    : `# Skill 规定（必须遵守）
+    ? `# Skill 调用
+使用 DSH 原生 Skill：/${mirror.name}
+SKILL.md 由 DSH 加载；提到的 references/ 按需读取 ${mirror.dir} 下对应路径，不要跳过。若未自动加载，请直接读取 ${join(mirror.dir, 'SKILL.md')} 作为审计规定。`
+    : `# Skill 规定
 ${skillPromptContent(skill) || '（该 Skill 未提供具体审计规定）'}`
   const callLine = native ? `/${mirror.name}\n\n` : ''
 
-  return `${callLine}你是一名资深代码安全审计工程师，正在按照指定的审计 Skill 执行一个自动化的代码审计任务。
+  return `${callLine}你是一名资深代码安全审计工程师，按指定 Skill 执行自动化代码审计。
 
-# 任务信息
-- 任务名称：${task.name}
-- 审计目录：${task.repo_path}
-- 任务说明：${task.description || '（无）'}
-
-# 审计 Skill
-- 名称：${skill.name}
-- 分类：${skill.category || '未分类'}
-- 说明：${skill.description || '（无）'}
+# 任务
+- 名称：${task.name}
+- 目录：${task.repo_path}
+- 说明：${task.description || '（无）'}
+- Skill：${skill.name}（${skill.category || '未分类'}）｜${skill.description || '（无）'}
 
 ${skillSection}
 
-# 审计要求的优先级（必须遵守）
-- 该 Skill 是本任务的唯一权威：审计范围、检查项、判定标准、执行步骤、工具用法、报告格式与产出位置全部严格按 Skill 执行；Skill 未要求的内容不要审计、不要报告。
-- 本插件只提供附加能力（进度上报、漏洞记录、报告归档 / 导出），不得改变、简化、跳过或削弱 Skill 的任何审计要求、步骤与技巧；两者冲突时以 Skill 为准。
-- Skill 要求写入文件时（例如把报告写入被审计项目的 \`reports/\`、生成清单或 PoC 文件），按 Skill 要求创建这些文件，这是只读约束的唯一例外，不得因为插件而省略该产出。
-- Skill 未要求写入的场景，仍以只读方式查看代码，不要修改仓库中的其他文件，不要执行会产生副作用的命令。
-- 所有文件路径使用相对审计目录的路径，禁止使用绝对路径。
-- 只报告有明确代码证据的问题；不确定、无法定位到具体代码的猜测不要上报。
+${hasGlobal ? `${globalSection}\n\n` : ''}# 规则
+- ${hasGlobal ? '除全局审计提示词优先外，' : ''}Skill 是审计权威：范围、检查项、判定、步骤、工具用法、报告格式与产出位置均按 Skill 执行；未要求的不要审计、报告。插件仅附加进度上报、漏洞记录、报告归档 / 导出，不得削弱或跳过 Skill 要求；${hasGlobal ? '与全局审计提示词冲突时以全局审计提示词为准，其余以 Skill 为准' : '冲突时以 Skill 为准'}。${hasGlobal ? '\n- 全局审计提示词必须逐条执行；与 Skill 冲突时以全局审计提示词为准。' : ''}
+- Skill 要求写文件时按要求产出（只读约束的唯一例外）；其余只读代码、不改仓库、不执行副作用命令；路径用相对路径；只报有代码证据的问题。
 
-${conciseOutput ? `${SKILL_CONCISE_OUTPUT_RULES}\n\n` : ''}# 进度上报（附加能力，不影响 Skill 流程）
-- 按 Skill 规定的流程审计；在不打断 Skill 步骤的前提下，开始前调用工具 \`code_audit_report_progress\`，参数 prompt_name 为 "${skill.name}"，status 为 started。
-- 审计完成后再次调用，status 为 done，note 用一句话说明结果，例如"已检查 18 个文件，发现 2 个问题"。
-
-# 漏洞记录（附加能力，不改变 Skill 判定）
-每确认一个漏洞，调用工具 \`code_audit_submit_finding\`，参数含义：
-- title：简短明确的漏洞标题
-- severity：critical / high / medium / low / info 之一
-- category：漏洞分类
-- file_path：相对路径
-- line_start / line_end：证据代码所在行号（整数）
-- code_snippet：关键代码片段（不超过 20 行）
-- description：漏洞成因与影响
-- evidence：可复现的触发路径或数据流（source → sink）
-- recommendation：具体修复建议
-- poc_request：可利用漏洞必须提供 PoC 请求包示例。包含（1）原始 HTTP 请求：请求行、Host、必要的 Cookie/Token/Content-Type 等 Header、Body；（2）一条把同一请求写成可直接执行的 curl 命令。仅当漏洞无法通过 HTTP 触发（如本地条件、需依赖内部状态）时留空，并在 evidence 中说明复现步骤。
-- prompt_name：Skill 模式下无需填写。
-
-# 结束要求
-- 先完成 Skill 规定的全部步骤与产出（含 Skill 要求的文件写入 / 报告），再做插件侧归档。
-- 调用 \`code_audit_submit_summary\` 输出本次审计总结：Skill 覆盖范围、发现数量、未覆盖或未发现问题的原因。
-如果本次没有任何发现，也必须调用 \`code_audit_submit_summary\` 说明"未发现符合条件的问题"，不要直接结束。`
+${conciseOutput ? `${SKILL_CONCISE_OUTPUT_RULES}\n\n` : ''}# 进度与漏洞上报（插件附加）
+- 按 Skill 流程审计；开始前 \`code_audit_report_progress\`（prompt_name="${skill.name}", status=started），完成后 status=done 并一句话说明结果。
+- 每确认一个漏洞调用 \`code_audit_submit_finding\`：title、severity（critical/high/medium/low/info）、category、file_path（相对路径）、line_start/line_end、code_snippet（≤20 行）、description、evidence（source→sink）、recommendation、poc_request（可利用漏洞提供原始 HTTP 请求 + 可直接执行的 curl，无法 HTTP 触发可留空并说明复现步骤）、prompt_name 留空。
+- 先完成 Skill 规定的全部步骤与产出（含写文件 / 报告），再调用 \`code_audit_submit_summary\` 提交总结（覆盖范围、发现数量、未发现 / 未覆盖原因）；无发现也需说明。`
 }

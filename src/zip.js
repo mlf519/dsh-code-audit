@@ -6,6 +6,11 @@ const EOCD_SIGNATURE = 0x06054b50
 const UTF8_FLAG = 0x0800
 const MAX_ENTRIES = 2000
 const MAX_UNCOMPRESSED = 64 * 1024 * 1024
+// RAR 解压库会先把条目展开到内存再返回，无法在解压过程中限流，
+// 因此对 RAR 采用更小的压缩包/解压上限与压缩比检查作为纵深防护。
+const MAX_RAR_COMPRESSED = 8 * 1024 * 1024
+const MAX_RAR_UNCOMPRESSED = 32 * 1024 * 1024
+const MAX_RAR_RATIO = 200
 
 /** Build a ZIP archive from entries ({ path, content, encoding }). */
 export function createZip(entries) {
@@ -99,6 +104,7 @@ export function readZip(buffer) {
     pointer = nameStart + nameLength + extraLength + commentLength
 
     if (size > MAX_UNCOMPRESSED) throw inputError(`ZIP 内文件过大：${name}`)
+    const sizeBefore = totalSize
     totalSize += size
     if (totalSize > MAX_UNCOMPRESSED) throw inputError('ZIP 解压后内容过大')
 
@@ -116,10 +122,17 @@ export function readZip(buffer) {
     if (method === 0) {
       buffer = raw
     } else if (method === 8) {
-      buffer = inflateRawSync(raw)
+      try {
+        // 限制实际解压输出，避免声明很小但实际膨胀很大的压缩炸弹耗尽内存。
+        const remaining = MAX_UNCOMPRESSED - sizeBefore
+        buffer = inflateRawSync(raw, { maxOutputLength: Math.max(1, remaining) })
+      } catch (error) {
+        throw inputError(`ZIP 解压失败或解压后内容过大：${name}（${error?.message ?? error}）`)
+      }
     } else {
       throw inputError(`ZIP 使用了不支持的压缩方式 ${method}：${name}`)
     }
+    if (buffer.length !== size) throw inputError(`ZIP 文件大小与声明不一致：${name}`)
     if (crc32(buffer) !== crc) {
       throw inputError(`ZIP 文件校验失败：${name}`)
     }
@@ -149,6 +162,9 @@ function isRar(data) {
 }
 
 async function readRar(data) {
+  if (data.length > MAX_RAR_COMPRESSED) {
+    throw inputError('RAR 压缩包体积过大（上限 8MB），请改用 ZIP 或拆分为更小的包')
+  }
   let unrar
   try {
     unrar = await import('node-unrar-js')
@@ -175,8 +191,16 @@ async function readRar(data) {
   for (const header of headers) {
     if (header.flags?.directory) continue
     if (header.flags?.encrypted) throw inputError(`RAR 内文件已加密，无法导入：${header.name}`)
-    declaredSize += Number(header.unpSize) || 0
-    if (declaredSize > MAX_UNCOMPRESSED) throw inputError('RAR 解压后内容过大')
+    const declared = Number(header.unpSize) || 0
+    const packed = Number(header.packSize ?? header.packedSize) || 0
+    // 非空压缩数据却声明解压大小为 0，通常是被篡改的压缩炸弹头部。
+    if (declared <= 0 && packed > 0) throw inputError(`RAR 文件大小声明异常：${header.name}`)
+    if (declared > MAX_RAR_UNCOMPRESSED) throw inputError(`RAR 内文件过大：${header.name}`)
+    if (declared > 0 && packed > 0 && declared / packed > MAX_RAR_RATIO) {
+      throw inputError(`RAR 压缩比异常（疑似压缩炸弹）：${header.name}`)
+    }
+    declaredSize += declared
+    if (declaredSize > MAX_RAR_UNCOMPRESSED) throw inputError('RAR 解压后内容过大')
   }
 
   const entries = []
@@ -190,8 +214,13 @@ async function readRar(data) {
       if (!path) continue
       const bytes = file.extraction
       if (!bytes) continue
+      if (bytes.length > MAX_RAR_UNCOMPRESSED) throw inputError('RAR 解压后内容过大')
+      // 声明大小与实际大小不一致的条目按压缩炸弹处理。
+      if (Number(header.unpSize) > 0 && bytes.length > Number(header.unpSize) * 2 + 1024 * 1024) {
+        throw inputError(`RAR 文件大小与声明不一致：${header.name}`)
+      }
       totalSize += bytes.length
-      if (totalSize > MAX_UNCOMPRESSED) throw inputError('RAR 解压后内容过大')
+      if (totalSize > MAX_RAR_UNCOMPRESSED) throw inputError('RAR 解压后内容过大')
       entries.push(decodeEntry(path, Buffer.from(bytes)))
     }
   } catch (error) {
@@ -250,11 +279,14 @@ function findEocd(data) {
 }
 
 function safePath(value) {
-  return String(value ?? '')
+  const path = String(value ?? '')
     .replaceAll('\\', '/')
     .replace(/^\.?\//, '')
     .replace(/\/+/g, '/')
     .trim()
+  if (!path || path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.includes(':')) return ''
+  if (path.split('/').includes('..')) return ''
+  return path
 }
 
 function dosTimestamp(date) {

@@ -38,11 +38,17 @@ export class AuditScheduler {
         } catch (error) {
           const message = String(error?.message ?? error)
           this.log(`定时任务「${task.name}」启动失败：${message}`)
+          // 并发已满等可重试错误保留到期状态，等下一轮调度再启动，避免单次任务被直接判失败。
+          if (error?.retryable) continue
           if (task.schedule_type === 'once') {
-            this.store.updateTask(task.id, { status: 'failed', next_run_at: null })
+            this.store.updateTask(task.id, { status: 'failed', next_run_at: null, schedule_error: message })
           } else {
             const next = rescheduleAfterRun(task)
-            this.store.updateTask(task.id, { ...next, status: next.next_run_at ? 'scheduled' : 'failed' })
+            this.store.updateTask(task.id, {
+              ...next,
+              status: next.next_run_at ? 'scheduled' : 'failed',
+              schedule_error: message,
+            })
           }
         }
       }

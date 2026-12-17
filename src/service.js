@@ -15,12 +15,41 @@ export function updateTask(store, id, input) {
   const current = store.getTask(id)
   if (!current) throw inputError('审计任务不存在', 404)
   const fields = validateTaskFields(store, input, current)
-  const schedule = safeSchedule({ ...input, schedule_type: input.schedule_type ?? current.schedule_type }, current)
-  const updated = store.updateTask(id, { ...fields, ...schedule })
+  // 运行中的任务正在按旧范围执行，修改审计范围会让界面展示、覆盖报告与实际运行不一致。
+  const running = typeof store.activeRuns === 'function'
+    && store.activeRuns().some(run => run.task_id === id)
+  if (running) {
+    const currentPromptIds = Array.isArray(current.prompt_ids) ? current.prompt_ids : []
+    const promptChanged = fields.prompt_ids.length !== currentPromptIds.length
+      || fields.prompt_ids.some(promptId => !currentPromptIds.includes(promptId))
+    const scopeChanged = fields.audit_mode !== current.audit_mode
+      || fields.skill_id !== (current.skill_id ?? '')
+      || fields.subagent_audit !== Boolean(current.subagent_audit)
+      || (fields.audit_mode === 'prompts' && promptChanged)
+    if (scopeChanged) {
+      throw inputError('任务正在运行，无法修改审计范围（提示词、Skill、审计模式或多子 agent 设置），请先暂停或取消后再修改', 409)
+    }
+  }
+  const scheduleType = String(input.schedule_type ?? current.schedule_type ?? 'manual')
+  const scheduleChanged = scheduleType !== current.schedule_type
+    || (scheduleType === 'once' && input.schedule_at !== undefined
+      && new Date(input.schedule_at).getTime() !== new Date(current.schedule_at ?? 0).getTime())
+    || (scheduleType === 'cron' && input.schedule_cron !== undefined
+      && String(input.schedule_cron).trim() !== String(current.schedule_cron ?? '').trim())
+    || (scheduleType === 'interval' && input.interval_minutes !== undefined
+      && Math.floor(Number(input.interval_minutes)) !== Math.floor(Number(current.interval_minutes)))
+    || (input.enabled !== undefined && Boolean(input.enabled) !== Boolean(current.enabled))
+  const schedule = scheduleChanged
+    ? safeSchedule({ ...input, schedule_type: scheduleType, enabled: fields.enabled }, current)
+    : {}
+  const updated = store.updateTask(id, { ...fields, ...schedule, schedule_error: '' })
   if (!fields.enabled && updated) {
+    // 停用调度只影响待调度状态，暂停/中断/已完成等状态需要保留，否则界面会误显示为草稿。
+    // 注意 applySchedule 可能已把状态写成 draft，这里以更新前的任务状态为准。
+    const preserved = ['paused', 'interrupted', 'completed', 'failed', 'cancelled'].includes(current.status)
     return store.updateTask(id, {
       next_run_at: null,
-      status: updated.status === 'running' ? 'running' : 'draft',
+      status: current.status === 'running' ? 'running' : preserved ? current.status : 'draft',
     })
   }
   return updated
@@ -105,11 +134,42 @@ export function buildState(store, { dataDir, maxConcurrentRuns } = {}) {
     const { skill_report: skillReport, ...rest } = run
     return { ...rest, has_skill_report: Boolean(skillReport) }
   }
-  const latestRunMap = new Map()
-  const skillReportTasks = new Set()
-  for (const run of runs) {
-    if (!latestRunMap.has(run.task_id)) latestRunMap.set(run.task_id, run)
-    if (String(run.skill_report ?? '').trim()) skillReportTasks.add(run.task_id)
+  // 每个任务的最新运行与 Skill 报告存在性单独查询，避免被全局最近 100 条运行截断。
+  const latestRunMap = new Map(
+    (typeof store.latestRunsByTask === 'function' ? store.latestRunsByTask() : runs)
+      .reduce((list, run) => {
+        if (!list.some(item => item.task_id === run.task_id)) list.push(run)
+        return list
+      }, [])
+      .map(run => [run.task_id, run]),
+  )
+  const skillReportTasks = typeof store.taskIdsWithSkillReport === 'function'
+    ? store.taskIdsWithSkillReport()
+    : new Set(runs.filter(run => String(run.skill_report ?? '').trim()).map(run => run.task_id))
+
+  // 比较任务当前审计范围与运行快照，范围变化后原会话无法继续，只能重新开始。
+  const scopeChangedFor = (task, run) => {
+    const saved = run?.progress?.scope
+    if (!saved || typeof saved !== 'object') return false
+    const auditMode = task.audit_mode === 'skill' ? 'skill' : 'prompts'
+    const skill = auditMode === 'skill' && task.skill_id ? skillMap.get(task.skill_id) : undefined
+    const unitNames = auditMode === 'skill'
+      ? (skill ? [skill.name] : [])
+      : (task.prompt_ids ?? [])
+        .map(id => promptMap.get(id))
+        .filter(prompt => prompt && prompt.enabled)
+        .map(prompt => prompt.name)
+    const valid = auditMode === 'skill' ? Boolean(skill) : unitNames.length > 0
+    const savedUnits = Array.isArray(saved.units)
+      ? saved.units.filter(name => typeof name === 'string' && name)
+      : []
+    const sameUnits = savedUnits.length === unitNames.length
+      && savedUnits.every(name => unitNames.includes(name))
+    const subagentAudit = auditMode === 'prompts' && Boolean(task.subagent_audit)
+    return !valid
+      || saved.mode !== auditMode
+      || Boolean(saved.subagentAudit) !== subagentAudit
+      || !sameUnits
   }
 
   const taskStats = new Map()
@@ -138,13 +198,23 @@ export function buildState(store, { dataDir, maxConcurrentRuns } = {}) {
     },
     tasks: tasks.map(task => ({
       ...task,
-      prompt_names: task.prompt_ids.map(id => promptMap.get(id)?.name).filter(Boolean),
+      // 仅启用提示词参与审计与范围展示，禁用项单独列出供界面标注。
+      prompt_names: task.prompt_ids
+        .map(id => promptMap.get(id))
+        .filter(prompt => prompt && prompt.enabled)
+        .map(prompt => prompt.name),
+      disabled_prompt_names: task.prompt_ids
+        .map(id => promptMap.get(id))
+        .filter(prompt => prompt && !prompt.enabled)
+        .map(prompt => prompt.name),
       skill_name: task.skill_id ? skillMap.get(task.skill_id)?.name ?? '' : '',
       finding_stats: taskStats.get(task.id) ?? { total: 0, open: 0 },
       has_skill_report: skillReportTasks.has(task.id),
+      scope_changed: latestRunMap.has(task.id) ? scopeChangedFor(task, latestRunMap.get(task.id)) : false,
       latest_run: latestRunMap.has(task.id) ? runSummary(latestRunMap.get(task.id)) : null,
     })),
     prompts,
+    globalPrompts: typeof store.listGlobalPrompts === 'function' ? store.listGlobalPrompts() : [],
     skills: skills.map(skillSummary),
     findings: findings.map(finding => ({
       ...finding,
@@ -152,7 +222,11 @@ export function buildState(store, { dataDir, maxConcurrentRuns } = {}) {
       prompt_name: finding.prompt_id ? promptMap.get(finding.prompt_id)?.name ?? '' : '',
       skill_name: finding.skill_id ? skillMap.get(finding.skill_id)?.name ?? '' : '',
     })),
-    runs: runs.map(run => ({ ...runSummary(run), task_name: taskMap.get(run.task_id)?.name ?? '' })),
+    runs: runs.map(run => ({
+      ...runSummary(run),
+      task_name: taskMap.get(run.task_id)?.name ?? '',
+      scope_changed: taskMap.has(run.task_id) ? scopeChangedFor(taskMap.get(run.task_id), run) : false,
+    })),
     settings: store.allSettings({
       maxConcurrentRuns,
       defaultProvider: '',

@@ -1,10 +1,45 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildTaskReport } from './report.js'
+import { normalizePromptName } from './runner.js'
 import { createTask } from './service.js'
 import { FINDING_STATUSES, SEVERITIES } from './util.js'
 
 const textResult = value => [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+
+/**
+ * Read a vulnerability prompt for the auditing agent (including sub-agents).
+ * Child agents are not mapped to a parent run, so the task scope check is only
+ * applied when the caller is the main audit agent of a running task.
+ */
+export function readVulnerabilityPrompt(store, runner, promptName, agent) {
+  const requested = String(promptName ?? '').trim()
+  if (!requested) throw new Error('请提供 prompt_name（要读取的漏洞提示词名称）')
+  const all = store.listPrompts()
+  let prompt = all.find(item => item.name === requested)
+  if (!prompt) {
+    const wanted = normalizePromptName(requested)
+    prompt = all.find(item => normalizePromptName(item.name) === wanted)
+  }
+  if (!prompt) throw new Error(`漏洞审计提示词不存在：${requested}`)
+  if (!prompt.enabled) throw new Error(`漏洞审计提示词已禁用：${prompt.name}`)
+  const context = runner?.contextForAgentOrChild
+    ? runner.contextForAgentOrChild(agent)
+    : runner?.contextForAgent?.(agent)
+  if (context) {
+    const task = store.getTask(context.taskId)
+    if (task && task.audit_mode !== 'skill') {
+      const allowed = new Set((task.prompt_ids ?? []).map(String))
+      if (!allowed.has(prompt.id)) throw new Error(`漏洞提示词「${prompt.name}」不在当前任务的审计范围内`)
+    }
+  }
+  return {
+    name: prompt.name,
+    category: prompt.category,
+    default_severity: prompt.default_severity,
+    content: prompt.content,
+  }
+}
 
 /** Register the model-facing audit tools. */
 export async function registerAuditTools(ctx, { store, runner, dataDir, log = () => {} }) {
@@ -133,7 +168,7 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
 
   register(defineTool({
     name: 'code_audit_list_prompts',
-    description: '列出可用的漏洞审计提示词（名称、分类、默认严重级别、是否启用）。',
+    description: '列出可用的漏洞审计提示词（名称、分类、默认严重级别、是否启用）。读取提示词正文请使用 code_audit_get_prompt。',
     parameters: {},
     output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
     async execute() {
@@ -147,6 +182,22 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
           builtin: prompt.builtin,
         })),
       }
+    },
+  }))
+
+  register(defineTool({
+    name: 'code_audit_get_prompt',
+    description: '读取指定漏洞审计提示词的完整正文与判定标准。漏洞提示词模式以配置的漏洞提示词为主要审计依据，也可结合自身思考补充；可按需调用（prompt_name=类型名称），多子 agent 模式下由主对话创建子 agent 前读取作为主要依据，子 agent 无需调用。',
+    parameters: {
+      prompt_name: {
+        type: 'string',
+        description: '要读取的漏洞审计提示词名称（与任务要审计的漏洞类型名称一致）',
+        required: true,
+      },
+    },
+    output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
+    async execute(args, exec) {
+      return readVulnerabilityPrompt(store, runner, args.prompt_name, exec?.agent)
     },
   }))
 

@@ -36,27 +36,34 @@ export function stringifyPromptsDocument(prompts) {
 
 /** Parse a backup document into an array of prompt records. */
 export function parsePromptsDocument(text) {
-  const source = String(text ?? '').replace(/^\uFEFF/, '')
-  if (source.trim() === '') throw new Error('YAML 内容为空')
-  let document
-  const trimmed = source.trimStart()
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    document = JSON.parse(source)
-  } else {
-    document = parseYamlDocument(source)
+  try {
+    const source = String(text ?? '').replace(/^\uFEFF/, '')
+    if (source.trim() === '') throw new Error('YAML 内容为空')
+    let document
+    const trimmed = source.trimStart()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      document = JSON.parse(source)
+    } else {
+      document = parseYamlDocument(source)
+    }
+    const list = Array.isArray(document) ? document : document?.prompts
+    if (!Array.isArray(list)) throw new Error('备份文件缺少 prompts 列表')
+    return list
+      .filter(item => item && typeof item === 'object')
+      .map(item => ({
+        name: String(item.name ?? '').trim(),
+        category: String(item.category ?? '').trim(),
+        default_severity: String(item.defaultSeverity ?? item.default_severity ?? 'medium').trim(),
+        enabled: item.enabled === undefined ? true : item.enabled !== false,
+        content: String(item.content ?? ''),
+      }))
+      .filter(item => item.name !== '')
+  } catch (error) {
+    if (error?.status) throw error
+    const wrapped = new Error(error?.message ?? String(error))
+    wrapped.status = 400
+    throw wrapped
   }
-  const list = Array.isArray(document) ? document : document?.prompts
-  if (!Array.isArray(list)) throw new Error('备份文件缺少 prompts 列表')
-  return list
-    .filter(item => item && typeof item === 'object')
-    .map(item => ({
-      name: String(item.name ?? '').trim(),
-      category: String(item.category ?? '').trim(),
-      default_severity: String(item.defaultSeverity ?? item.default_severity ?? 'medium').trim(),
-      enabled: item.enabled === undefined ? true : item.enabled !== false,
-      content: String(item.content ?? ''),
-    }))
-    .filter(item => item.name !== '')
 }
 
 /** Parse one YAML document into plain JavaScript values. */

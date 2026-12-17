@@ -221,6 +221,7 @@ body.col-resizing { cursor: col-resize; user-select: none; }
 .prompt-item { display: flex; gap: 9px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; cursor: pointer; background: var(--soft-bg); }
 .prompt-item:hover { border-color: var(--line-strong); }
 .prompt-item.selected { border-color: var(--brand); background: var(--brand-soft); }
+.prompt-item.disabled { opacity: .6; cursor: default; }
 .prompt-item input { width: auto; margin-top: 2px; }
 .prompt-item .meta { color: var(--muted); font-size: 11.5px; }
 .prompt-item .name { font-weight: 600; }

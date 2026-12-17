@@ -551,7 +551,7 @@ export function createSessionManager({
         const members = [id, ...familyOf(id, headers)]
         for (const memberId of members) {
           if (running.has(memberId)) throw new Error('会话或子 agent 正在运行，无法归档')
-          if (guarded.has(memberId)) throw new Error('该会话属于暂停中的审计任务，请先取消或继续该任务')
+          if (guarded.has(memberId)) throw new Error('该会话属于暂停或可断点继续的审计任务，请先取消/删除对应运行或继续该任务')
         }
         let archived = false
         try {
@@ -667,7 +667,7 @@ export function createSessionManager({
         const guarded = protectedSessions()
         for (const memberId of members) {
           if (running.has(memberId)) throw new Error('会话或子 agent 正在运行，无法删除')
-          if (guarded.has(memberId)) throw new Error('该会话属于暂停中的审计任务，请先取消或继续该任务')
+          if (guarded.has(memberId)) throw new Error('该会话属于暂停或可断点继续的审计任务，请先取消/删除对应运行或继续该任务')
         }
         // Hide the row from the left sidebar before the artifact disappears.
         try {

@@ -46,16 +46,22 @@ const TRIGGER_LABELS = {
 
 const COVERAGE_LABELS = {
   running: '审计中',
+  paused: '已暂停',
   completed: '已完成',
   partial: '部分完成',
   pending: '未审计',
   failed: '审计失败',
+  disabled: '未启用',
 }
 
 /** Build an exportable audit report for one task. */
 export function buildTaskReport(store, taskId, format = 'markdown', { type = 'standard' } = {}) {
   const task = store.getTask(taskId)
-  if (!task) throw new Error('审计任务不存在')
+  if (!task) {
+    const error = new Error('审计任务不存在')
+    error.status = 404
+    throw error
+  }
   const normalized = format === 'md' ? 'markdown' : format
   const stamp = new Date().toISOString().slice(0, 10)
   if (type === 'skill') return buildSkillReport(store, task, normalized, stamp)
@@ -96,13 +102,23 @@ function buildCoverage(store, task, findings, latestRun) {
   const typeStates = new Map(
     (latestRun?.progress?.types ?? []).map(item => [String(item?.name ?? ''), item]),
   )
+  const paused = task.status === 'paused'
   const taskState = task.status === 'running'
     ? 'running'
-    : task.status === 'completed'
-      ? 'completed'
-      : task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted'
-        ? 'partial'
-        : 'pending'
+    : paused
+      ? 'paused'
+      : task.status === 'completed'
+        ? 'completed'
+        : task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted'
+          ? 'partial'
+          : 'pending'
+  const inProgress = taskState === 'running' || taskState === 'paused'
+  const progressNote = count => {
+    if (count > 0) return `已记录 ${count} 个漏洞`
+    if (taskState === 'completed') return '已完成，未发现问题'
+    if (taskState === 'paused') return '已暂停，尚未发现问题'
+    return '尚在审计或未完成，暂无发现'
+  }
   if (task.audit_mode === 'skill') {
     const skill = task.skill_id ? store.getSkill(task.skill_id) : undefined
     if (!skill) {
@@ -127,18 +143,30 @@ function buildCoverage(store, task, findings, latestRun) {
       findings: count,
       state,
       stateLabel: COVERAGE_LABELS[state],
-      note: state === 'pending'
-        ? '该 Skill 尚未审计'
-        : count > 0
-          ? `已记录 ${count} 个漏洞`
-          : taskState === 'completed'
-            ? '已完成，未发现问题'
-            : '尚在审计或未完成，暂无发现',
+      note: state === 'pending' ? '该 Skill 尚未审计' : progressNote(count),
     }]
   }
   const prompts = task.prompt_ids.map(id => store.getPrompt(id)).filter(Boolean)
-  return prompts.map(prompt => {
+  const doneTypes = latestRun?.progress?.doneTypes
+  const reportedDone = Array.isArray(doneTypes) ? new Set(doneTypes.map(String)) : null
+  // 有进度类型明细（多子 agent）或 doneTypes（单 agent）时才校验各类型是否真正上报完成。
+  const canVerifyTypes = typeStates.size > 0 || Boolean(reportedDone)
+  const coverage = prompts.map(prompt => {
     const count = findings.filter(finding => finding.prompt_id === prompt.id).length
+    if (!prompt.enabled) {
+      return {
+        id: prompt.id,
+        name: prompt.name,
+        category: prompt.category || '',
+        severity: prompt.default_severity,
+        findings: count,
+        state: 'disabled',
+        stateLabel: COVERAGE_LABELS.disabled,
+        note: count > 0
+          ? `该提示词已禁用，未纳入本次审计；此前记录 ${count} 个漏洞`
+          : '该提示词已禁用，未纳入本次审计',
+      }
+    }
     const typeState = typeStates.get(prompt.name)
     if (typeState?.status === 'failed') {
       return {
@@ -153,7 +181,15 @@ function buildCoverage(store, task, findings, latestRun) {
       }
     }
     let state = taskState
+    let note
     if (taskState === 'running' && count > 0) state = 'partial'
+    if (taskState === 'completed' && canVerifyTypes) {
+      const verified = typeState ? typeState.status === 'done' : Boolean(reportedDone?.has(prompt.name))
+      if (!verified) {
+        state = 'partial'
+        note = '任务已结束但未上报该类型完成，覆盖情况不确定'
+      }
+    }
     return {
       id: prompt.id,
       name: prompt.name,
@@ -162,15 +198,26 @@ function buildCoverage(store, task, findings, latestRun) {
       findings: count,
       state,
       stateLabel: COVERAGE_LABELS[state],
-      note: state === 'pending'
-        ? '该类型尚未审计'
-        : count > 0
-          ? `已记录 ${count} 个漏洞`
-          : taskState === 'completed'
-            ? '已完成，未发现问题'
-            : '尚在审计或未完成，暂无发现',
+      note: note ?? (state === 'pending' ? '该类型尚未审计' : progressNote(count)),
     }
   })
+  // 提示词被删除或上报的 prompt_name 无法匹配时，漏洞不归属任何类型，单独列出避免遗漏。
+  const coveredIds = new Set(prompts.map(prompt => prompt.id))
+  const unmatched = findings.filter(finding => !finding.prompt_id || !coveredIds.has(finding.prompt_id))
+  if (unmatched.length > 0) {
+    const state = taskState === 'completed' ? 'completed' : taskState === 'paused' ? 'paused' : 'partial'
+    coverage.push({
+      id: 'unmatched',
+      name: '未匹配提示词的漏洞',
+      category: '',
+      severity: '',
+      findings: unmatched.length,
+      state,
+      stateLabel: COVERAGE_LABELS[state],
+      note: `已记录 ${unmatched.length} 个未能匹配到审计提示词的漏洞`,
+    })
+  }
+  return coverage
 }
 
 function buildReportMeta(store, task, runs, findings) {
@@ -196,7 +243,11 @@ function buildReportMeta(store, task, runs, findings) {
     statusLabel: TASK_STATUS_LABELS[task.status] ?? task.status,
     auditMode,
     skillName: skill?.name ?? '',
-    promptCount: auditMode === 'skill' ? 1 : task.prompt_ids.length,
+    promptCount: auditMode === 'skill'
+      ? 1
+      : task.prompt_ids
+        .map(id => store.getPrompt(id))
+        .filter(prompt => prompt && prompt.enabled).length,
     total: findings.length,
     severityCounts,
     statusCounts,
@@ -283,11 +334,48 @@ function coverageSeverityLabel(item) {
 }
 
 function escapeCell(value) {
-  return String(value ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>')
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('|', '\\|')
+    .replace(/\r?\n/g, '<br>')
 }
 
 function mdBlock(value) {
   return String(value ?? '').replace(/\r\n/g, '\n').replace(/\n+$/g, '')
+}
+
+/** 自由文本块：转义 HTML 标签，避免 Markdown 查看器把内容当作原始 HTML 执行。 */
+function mdSafeBlock(value) {
+  return mdBlock(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+}
+
+/** 标题/列表等单行 Markdown 位置：折叠换行、转义 HTML 与会改变格式的内联符号。 */
+function mdInline(value) {
+  return String(value ?? '')
+    .replace(/\r?\n/g, ' ')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replace(/([\\`*_{}[\]()#+!|])/g, '\\$1')
+}
+
+/** 行内代码片段：去掉换行并转义反引号，避免破坏代码跨度。 */
+function mdCode(value) {
+  return String(value ?? '').replace(/\r?\n/g, ' ').replace(/`/g, '\\`')
+}
+
+/** 生成比内容中任意反引号串更长的代码围栏，防止内容提前闭合代码块。 */
+function codeFence(content, language = '') {
+  const text = mdBlock(content)
+  const runs = text.match(/`+/g) ?? []
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0)
+  const fence = '`'.repeat(Math.max(3, longest + 1))
+  return [`${fence}${language}`, text, fence]
 }
 
 function htmlText(value) {
@@ -297,16 +385,19 @@ function htmlText(value) {
 function renderMarkdownReport(task, runs, findings, coverage, meta) {
   const sorted = orderedFindings(findings)
   const lines = []
-  lines.push(`# ${task.name} 代码审计报告`)
+  const numerals = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十']
+  let sectionIndex = 0
+  const sectionTitle = title => `## ${numerals[sectionIndex++] ?? sectionIndex}、${title}`
+  lines.push(`# ${mdInline(task.name)} 代码审计报告`)
   lines.push('')
   lines.push(`> 报告编号：${meta.reportNo} ｜ 生成时间：${meta.generatedAt}`)
   lines.push('')
-  lines.push('## 一、报告信息')
+  lines.push(sectionTitle('报告信息'))
   lines.push('')
   lines.push('| 项目 | 内容 |')
   lines.push('| --- | --- |')
   lines.push(`| 任务名称 | ${escapeCell(task.name)} |`)
-  lines.push(`| 审计目录 | \`${escapeCell(task.repo_path)}\` |`)
+  lines.push(`| 审计目录 | \`${mdCode(task.repo_path)}\` |`)
   lines.push(`| 任务说明 | ${escapeCell(task.description || '—')} |`)
   lines.push(`| 任务状态 | ${escapeCell(meta.statusLabel)} |`)
   lines.push(`| 审计类型 | ${meta.auditMode === 'skill' ? `审计 Skill：${escapeCell(meta.skillName || '已删除')}` : `${meta.promptCount} 个`} |`)
@@ -315,7 +406,7 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
   if (task.next_run_at) lines.push(`| 下次执行 | ${escapeCell(fmtDate(task.next_run_at))} |`)
   lines.push('')
 
-  lines.push('## 二、执行摘要')
+  lines.push(sectionTitle('执行摘要'))
   lines.push('')
   lines.push(executiveSummary(meta))
   lines.push('')
@@ -334,16 +425,16 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
     lines.push('### 重点漏洞')
     lines.push('')
     for (const [index, finding] of sorted.slice(0, 5).entries()) {
-      lines.push(`${index + 1}. **${findingNumber(index)}｜${finding.title}** — ${SEVERITY_LABELS[finding.severity] ?? finding.severity}（${STATUS_LABELS[finding.status] ?? finding.status}），\`${findingLocation(finding)}\``)
+      lines.push(`${index + 1}. **${findingNumber(index)}｜${mdInline(finding.title)}** — ${SEVERITY_LABELS[finding.severity] ?? finding.severity}（${STATUS_LABELS[finding.status] ?? finding.status}），\`${mdCode(findingLocation(finding))}\``)
     }
     lines.push('')
   }
 
-  lines.push('## 三、审计范围与方法')
+  lines.push(sectionTitle('审计范围与方法'))
   lines.push('')
-  lines.push(`- 审计对象：\`${task.repo_path}\``)
+  lines.push(`- 审计对象：\`${mdCode(task.repo_path)}\``)
   lines.push(meta.auditMode === 'skill'
-    ? `- 审计方式：按审计 Skill「${meta.skillName || '已删除的 Skill'}」的规定执行，Agent 以只读方式访问代码目录。`
+    ? `- 审计方式：按审计 Skill「${mdInline(meta.skillName || '已删除的 Skill')}」的规定执行，Agent 以只读方式访问代码目录。`
     : `- 审计方式：按任务启用的 ${meta.promptCount} 个漏洞审计提示词逐类执行，Agent 以只读方式访问代码目录。`)
   lines.push('- 证据要求：每个漏洞均需给出代码位置、成因、触发路径与修复建议；可远程利用的漏洞应附 PoC 请求包。')
   if (meta.latestRun) {
@@ -351,7 +442,7 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
   }
   lines.push('')
 
-  lines.push('## 四、审计覆盖')
+  lines.push(sectionTitle('审计覆盖'))
   lines.push('')
   lines.push('> 审计进行中或中断时，报告只包含已完成的发现；未审计的提示词以空章节保留。')
   lines.push('')
@@ -363,7 +454,7 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
   if (coverage.length === 0) lines.push('| — | — | — | — | 未配置审计提示词 |')
   lines.push('')
 
-  lines.push('## 五、漏洞详情')
+  lines.push(sectionTitle('漏洞详情'))
   lines.push('')
   if (sorted.length === 0) {
     lines.push('本次审计未发现符合条件的安全问题。')
@@ -377,43 +468,39 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
     lines.push('')
     for (const finding of group) {
       number += 1
-      lines.push(`#### ${findingNumber(number - 1)}｜${finding.title}`)
+      lines.push(`#### ${findingNumber(number - 1)}｜${mdInline(finding.title)}`)
       lines.push('')
       lines.push('| 项目 | 内容 |')
       lines.push('| --- | --- |')
       lines.push(`| 风险等级 | ${SEVERITY_LABELS[finding.severity] ?? finding.severity} |`)
       lines.push(`| 处理状态 | ${STATUS_LABELS[finding.status] ?? finding.status} |`)
       lines.push(`| 分类 | ${escapeCell(finding.category || '未分类')} |`)
-      lines.push(`| 位置 | \`${escapeCell(findingLocation(finding))}\` |`)
+      lines.push(`| 位置 | \`${mdCode(findingLocation(finding))}\` |`)
       lines.push(`| 发现时间 | ${escapeCell(fmtDate(finding.created_at))} |`)
       if (finding.status_note) lines.push(`| 处理备注 | ${escapeCell(finding.status_note)} |`)
       lines.push('')
       if (finding.description) {
         lines.push('**漏洞描述**')
         lines.push('')
-        lines.push(mdBlock(finding.description))
+        lines.push(mdSafeBlock(finding.description))
         lines.push('')
       }
       if (finding.evidence) {
         lines.push('**触发路径 / 数据流**')
         lines.push('')
-        lines.push(mdBlock(finding.evidence))
+        lines.push(mdSafeBlock(finding.evidence))
         lines.push('')
       }
       if (finding.code_snippet) {
         lines.push('**证据代码**')
         lines.push('')
-        lines.push('```')
-        lines.push(mdBlock(finding.code_snippet))
-        lines.push('```')
+        lines.push(...codeFence(finding.code_snippet))
         lines.push('')
       }
       lines.push('**PoC 请求包 / 复现示例**')
       lines.push('')
       if (finding.poc) {
-        lines.push('```http')
-        lines.push(mdBlock(finding.poc))
-        lines.push('```')
+        lines.push(...codeFence(finding.poc, 'http'))
       } else {
         lines.push('该漏洞未附 PoC 请求包，通常属于需本地条件、依赖内部状态或需人工构造请求的场景。请结合「触发路径」与证据代码进行复现验证。')
       }
@@ -421,7 +508,7 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
       if (finding.recommendation) {
         lines.push('**修复建议**')
         lines.push('')
-        lines.push(mdBlock(finding.recommendation))
+        lines.push(mdSafeBlock(finding.recommendation))
         lines.push('')
       }
     }
@@ -429,7 +516,7 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
 
   const emptyCoverage = coverage.filter(item => item.findings === 0)
   if (emptyCoverage.length > 0) {
-    lines.push('## 六、未发现问题或未完成的类型')
+    lines.push(sectionTitle('未发现问题或未完成的类型'))
     lines.push('')
     lines.push('| 审计类型 | 状态 | 说明 |')
     lines.push('| --- | --- | --- |')
@@ -439,7 +526,7 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
     lines.push('')
   }
 
-  lines.push('## 七、运行历史')
+  lines.push(sectionTitle('运行历史'))
   lines.push('')
   lines.push('| 运行 ID | 状态 | 触发方式 | 开始时间 | 结束时间 | 耗时 | 漏洞数 |')
   lines.push('| --- | --- | --- | --- | --- | --- | --- |')
@@ -450,13 +537,13 @@ function renderMarkdownReport(task, runs, findings, coverage, meta) {
   lines.push('')
 
   if (meta.latestRun?.summary) {
-    lines.push('## 八、最近一次运行总结')
+    lines.push(sectionTitle('最近一次运行总结'))
     lines.push('')
-    lines.push(mdBlock(meta.latestRun.summary))
+    lines.push(mdSafeBlock(meta.latestRun.summary))
     lines.push('')
   }
 
-  lines.push('## 九、说明与免责声明')
+  lines.push(sectionTitle('说明与免责声明'))
   lines.push('')
   lines.push('- 本报告由 dsh-code-audit 基于静态代码分析与 Agent 审计会话自动生成，结果可能包含误报或遗漏。')
   lines.push('- 报告中的 PoC 请求包仅用于授权范围内的安全验证，请勿用于未授权系统。')
@@ -531,6 +618,17 @@ function renderHtmlReport(task, runs, findings, coverage, meta) {
     const ratio = meta.total ? Math.round((count / meta.total) * 100) : 0
     return `<tr><td><span class="sev ${severity}">${SEVERITY_LABELS[severity]}</span></td><td>${count}</td><td><div class="bar"><span style="width:${ratio}%"></span></div>${ratio}%</td></tr>`
   }).join('')
+
+  let htmlSection = 0
+  const nextSectionNum = () => String(++htmlSection).padStart(2, '0')
+  const numSummary = nextSectionNum()
+  const numScope = nextSectionNum()
+  const numCoverage = nextSectionNum()
+  const numFindings = nextSectionNum()
+  const numEmpty = emptyCoverage.length > 0 ? nextSectionNum() : ''
+  const numRuns = nextSectionNum()
+  const numLatest = meta.latestRun?.summary ? nextSectionNum() : ''
+  const numNotice = nextSectionNum()
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -727,7 +825,7 @@ footer {
   </nav>
 
   <section id="summary">
-    <h2><span class="num">01</span>执行摘要</h2>
+    <h2><span class="num">${numSummary}</span>执行摘要</h2>
     <p class="lead">${escapeHtml(executiveSummary(meta))}</p>
     <table>
       <thead><tr><th>严重级别</th><th>数量</th><th>占比</th></tr></thead>
@@ -737,7 +835,7 @@ footer {
   </section>
 
   <section id="scope">
-    <h2><span class="num">02</span>审计范围与方法</h2>
+    <h2><span class="num">${numScope}</span>审计范围与方法</h2>
     <table>
       <tbody>
         <tr><th>审计目录</th><td><code>${escapeHtml(task.repo_path)}</code></td></tr>
@@ -751,7 +849,7 @@ footer {
   </section>
 
   <section id="coverage">
-    <h2><span class="num">03</span>审计覆盖</h2>
+    <h2><span class="num">${numCoverage}</span>审计覆盖</h2>
     <p class="muted">审计进行中或中断时，报告只包含已完成的发现；未审计的提示词以空章节保留。</p>
     <table>
       <thead><tr><th>审计类型</th><th>默认级别</th><th>状态</th><th>发现数</th><th>说明</th></tr></thead>
@@ -760,17 +858,17 @@ footer {
   </section>
 
   <section id="findings">
-    <h2><span class="num">04</span>漏洞详情</h2>
+    <h2><span class="num">${numFindings}</span>漏洞详情</h2>
     ${groupedFindings || '<p class="muted">本次审计未发现符合条件的安全问题。</p>'}
   </section>
 
   ${emptyCoverage.length > 0 ? `<section>
-    <h2><span class="num">05</span>未发现问题或未完成的类型</h2>
+    <h2><span class="num">${numEmpty}</span>未发现问题或未完成的类型</h2>
     <table><thead><tr><th>审计类型</th><th>状态</th><th>说明</th></tr></thead><tbody>${emptyRows}</tbody></table>
   </section>` : ''}
 
   <section id="runs">
-    <h2><span class="num">06</span>运行历史</h2>
+    <h2><span class="num">${numRuns}</span>运行历史</h2>
     <table>
       <thead><tr><th>运行 ID</th><th>状态</th><th>触发方式</th><th>开始时间</th><th>结束时间</th><th>耗时</th><th>漏洞数</th></tr></thead>
       <tbody>${runRows}</tbody>
@@ -778,12 +876,12 @@ footer {
   </section>
 
   ${meta.latestRun?.summary ? `<section>
-    <h2><span class="num">07</span>最近一次运行总结</h2>
+    <h2><span class="num">${numLatest}</span>最近一次运行总结</h2>
     <p>${htmlText(meta.latestRun.summary)}</p>
   </section>` : ''}
 
   <section id="notice">
-    <h2><span class="num">08</span>说明与免责声明</h2>
+    <h2><span class="num">${numNotice}</span>说明与免责声明</h2>
     <ul>
       <li>本报告由 dsh-code-audit 基于静态代码分析与 Agent 审计会话自动生成，结果可能包含误报或遗漏。</li>
       <li>报告中的 PoC 请求包仅用于授权范围内的安全验证，请勿用于未授权系统。</li>
@@ -810,7 +908,9 @@ function reportError(message) {
 function buildSkillReport(store, task, format, stamp) {
   if (task.audit_mode !== 'skill') throw reportError('该任务不是 Skill 模式，无法导出 Skill 报告')
   const skill = task.skill_id ? store.getSkill(task.skill_id) : undefined
-  const run = store.listRuns(task.id, 200).find(item => String(item.skill_report ?? '').trim())
+  const run = typeof store.latestSkillReportRun === 'function'
+    ? store.latestSkillReportRun(task.id)
+    : store.listRuns(task.id, 200).find(item => String(item.skill_report ?? '').trim())
   if (!run) throw reportError('该任务还没有提交 Skill 报告，请先完成一次 Skill 模式审计')
   const markdown = String(run.skill_report ?? '').trim()
   const generated = new Date()
@@ -928,10 +1028,16 @@ footer { margin-top: 40px; padding: 18px 48px 26px; border-top: 1px solid var(--
 /** Minimal Markdown renderer for Skill-authored reports (no external deps). */
 function renderMarkdownToHtml(markdown) {
   const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n')
+  // 行内代码先按反引号切分并原样保留，避免代码里的 ** / * 被误当作强调语法。
   const inline = text => escapeHtml(text)
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    .split(/(`[^`]+`)/g)
+    .map(part => {
+      if (/^`[^`]+`$/.test(part)) return `<code>${part.slice(1, -1)}</code>`
+      return part
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    })
+    .join('')
   const splitRow = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim())
   const html = []
   let index = 0

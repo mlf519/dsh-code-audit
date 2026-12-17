@@ -33,6 +33,8 @@ export function buildSkillMarkdown(skill) {
   return `---\n${frontmatter}\n---\n\n${body}${body.endsWith('\n') ? '' : '\n'}`
 }
 
+const MAX_REFERENCE_BYTES = 48 * 1024 * 1024
+
 /** Normalise untrusted skill input and keep the derived fields in sync. */
 export function normaliseSkillInput(input, current = {}) {
   const providedMarkdown = String(input.skill_md ?? '').trim()
@@ -48,10 +50,27 @@ export function normaliseSkillInput(input, current = {}) {
   const description = String(
     input.description || parsed.description || current.description || '',
   ).trim()
-  const content = parsed.body || String(input.content ?? current.content ?? '').replace(/\r\n/g, '\n')
+  // 前端提交了 SKILL.md 时正文以文档为准（包括用户主动清空正文），仅在未提供时回退旧 content。
+  const content = providedMarkdown
+    ? parsed.body
+    : String(input.content ?? current.content ?? '').replace(/\r\n/g, '\n')
   const references = input.references !== undefined
     ? normaliseReferences(input.references, current.references ?? [])
     : normaliseReferences(current.references ?? [])
+  // 与上传暂存限制保持一致：单个参考文件及单个 Skill 的参考文件合计均不超过 48MB。
+  let totalReferenceBytes = 0
+  for (const reference of references) {
+    const bytes = reference.encoding === BINARY_ENCODING
+      ? Buffer.byteLength(String(reference.content ?? ''), 'base64')
+      : Buffer.byteLength(String(reference.content ?? ''), 'utf8')
+    if (bytes > MAX_REFERENCE_BYTES) {
+      throw inputError(`参考文件「${reference.path}」超过 48MB，请压缩或拆分后重新上传`)
+    }
+    totalReferenceBytes += bytes
+  }
+  if (totalReferenceBytes > MAX_REFERENCE_BYTES) {
+    throw inputError('参考文件合计大小超过 48MB，请压缩或拆分后重新上传')
+  }
 
   const category = String(input.category ?? current.category ?? '').trim()
   const manifest = {
@@ -216,7 +235,8 @@ function coerceReferenceList(value) {
 
 function cleanReferencePath(value) {
   let path = cleanArchivePath(value)
-  if (!path || path.includes('..') || path.startsWith('/')) return ''
+  if (!path || path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.includes(':')) return ''
+  if (path.split('/').includes('..')) return ''
   if (!path.startsWith('references/') && !path.includes('/')) path = `references/${path}`
   return path.length > 200 ? '' : path
 }

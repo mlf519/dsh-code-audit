@@ -32,6 +32,17 @@ export class AuditStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS global_prompts (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        content TEXT NOT NULL DEFAULT '',
+        audit_mode TEXT NOT NULL DEFAULT 'both',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS skills (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL UNIQUE,
@@ -62,7 +73,8 @@ export class AuditStore {
         model TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        last_run_at TEXT
+        last_run_at TEXT,
+        schedule_error TEXT NOT NULL DEFAULT ''
       );
 
       CREATE TABLE IF NOT EXISTS runs (
@@ -123,6 +135,7 @@ export class AuditStore {
     this.ensureColumn('skills', 'references_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('skills', 'manifest_json', "TEXT NOT NULL DEFAULT '{}'")
     this.ensureColumn('prompts', 'sort_order', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('tasks', 'schedule_error', "TEXT NOT NULL DEFAULT ''")
   }
 
   /** Add a column to an existing table when an older database lacks it. */
@@ -313,6 +326,73 @@ export class AuditStore {
     return { prompt: this.createPrompt({ ...input, builtin: false }), created: true }
   }
 
+  // ---------------------------------------------------------- global prompts
+
+  listGlobalPrompts({ enabledOnly = false } = {}) {
+    const where = enabledOnly ? ' WHERE enabled = 1' : ''
+    return this.db.prepare(`SELECT * FROM global_prompts${where} ORDER BY sort_order, created_at`).all()
+      .map(row => this.mapGlobalPrompt(row))
+  }
+
+  getGlobalPrompt(id) {
+    const row = this.db.prepare('SELECT * FROM global_prompts WHERE id = ?').get(id)
+    return row ? this.mapGlobalPrompt(row) : undefined
+  }
+
+  getGlobalPromptByName(name) {
+    const row = this.db.prepare('SELECT * FROM global_prompts WHERE name = ?').get(name)
+    return row ? this.mapGlobalPrompt(row) : undefined
+  }
+
+  createGlobalPrompt(input) {
+    const stamp = nowIso()
+    const id = newId('gp')
+    const max = Number(this.db.prepare('SELECT MAX(sort_order) AS value FROM global_prompts').get()?.value ?? 0)
+    this.db.prepare(
+      `INSERT INTO global_prompts (id, name, content, audit_mode, enabled, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.name,
+      input.content ?? '',
+      input.audit_mode ?? 'both',
+      input.enabled === false ? 0 : 1,
+      max + 10,
+      stamp,
+      stamp,
+    )
+    return this.getGlobalPrompt(id)
+  }
+
+  updateGlobalPrompt(id, patch) {
+    const current = this.getGlobalPrompt(id)
+    if (!current) return undefined
+    this.db.prepare(
+      `UPDATE global_prompts SET name = ?, content = ?, audit_mode = ?, enabled = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      patch.name ?? current.name,
+      patch.content ?? current.content,
+      patch.audit_mode ?? current.audit_mode,
+      patch.enabled === undefined ? (current.enabled ? 1 : 0) : patch.enabled ? 1 : 0,
+      nowIso(),
+      id,
+    )
+    return this.getGlobalPrompt(id)
+  }
+
+  deleteGlobalPrompt(id) {
+    return this.db.prepare('DELETE FROM global_prompts WHERE id = ?').run(id).changes > 0
+  }
+
+  /** Enabled global prompts applicable to the given audit mode ('prompts' | 'skill'). */
+  enabledGlobalPromptsForMode(auditMode) {
+    const mode = auditMode === 'skill' ? 'skill' : 'prompts'
+    return this.db.prepare(
+      "SELECT * FROM global_prompts WHERE enabled = 1 AND (audit_mode = ? OR audit_mode = 'both') ORDER BY sort_order, created_at",
+    ).all(mode).map(row => this.mapGlobalPrompt(row))
+  }
+
   // ----------------------------------------------------------------- skills
 
   listSkills({ enabledOnly = false } = {}) {
@@ -401,8 +481,8 @@ export class AuditStore {
     this.db.prepare(
       `INSERT INTO tasks (id, name, repo_path, description, prompt_ids, audit_mode, skill_id, subagent_audit,
         concise_output, status, schedule_type, schedule_at, schedule_cron, interval_minutes, next_run_at, enabled,
-        provider, model, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        provider, model, created_at, updated_at, schedule_error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.name,
@@ -424,6 +504,7 @@ export class AuditStore {
       input.model ?? '',
       stamp,
       stamp,
+      input.schedule_error ?? '',
     )
     return this.getTask(id)
   }
@@ -435,7 +516,8 @@ export class AuditStore {
     this.db.prepare(
       `UPDATE tasks SET name = ?, repo_path = ?, description = ?, prompt_ids = ?, audit_mode = ?, skill_id = ?,
         subagent_audit = ?, concise_output = ?, status = ?, schedule_type = ?, schedule_at = ?, schedule_cron = ?,
-        interval_minutes = ?, next_run_at = ?, enabled = ?, provider = ?, model = ?, updated_at = ?, last_run_at = ?
+        interval_minutes = ?, next_run_at = ?, enabled = ?, provider = ?, model = ?, updated_at = ?, last_run_at = ?,
+        schedule_error = ?
        WHERE id = ?`,
     ).run(
       next.name,
@@ -457,6 +539,7 @@ export class AuditStore {
       next.model ?? '',
       nowIso(),
       next.last_run_at ?? null,
+      next.schedule_error ?? '',
       id,
     )
     return this.getTask(id)
@@ -497,12 +580,49 @@ export class AuditStore {
 
   listRuns(taskId, limit = 50) {
     const sql = taskId
-      ? 'SELECT * FROM runs WHERE task_id = ? ORDER BY started_at DESC LIMIT ?'
-      : 'SELECT * FROM runs ORDER BY started_at DESC LIMIT ?'
+      ? 'SELECT * FROM runs WHERE task_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?'
+      : 'SELECT * FROM runs ORDER BY started_at DESC, rowid DESC LIMIT ?'
     const rows = taskId
       ? this.db.prepare(sql).all(taskId, limit)
       : this.db.prepare(sql).all(limit)
     return rows.map(row => this.mapRun(row))
+  }
+
+  /** Latest run per task, independent of the global run-history window. */
+  latestRunsByTask() {
+    const rows = this.db.prepare(
+      `SELECT * FROM runs r
+       WHERE r.rowid = (
+         SELECT r2.rowid FROM runs r2 WHERE r2.task_id = r.task_id
+         ORDER BY r2.started_at DESC, r2.rowid DESC LIMIT 1
+       )`,
+    ).all()
+    return rows.map(row => this.mapRun(row))
+  }
+
+  /** Tasks that have at least one archived Skill report. */
+  taskIdsWithSkillReport() {
+    return new Set(
+      this.db.prepare("SELECT DISTINCT task_id FROM runs WHERE TRIM(skill_report) <> ''").all()
+        .map(row => row.task_id),
+    )
+  }
+
+  /** Newest run of a task that has a Skill report submitted. */
+  latestSkillReportRun(taskId) {
+    const row = this.db.prepare(
+      "SELECT * FROM runs WHERE task_id = ? AND TRIM(skill_report) <> '' ORDER BY started_at DESC, rowid DESC LIMIT 1",
+    ).get(taskId)
+    return row ? this.mapRun(row) : undefined
+  }
+
+  /** Sessions belonging to interrupted/failed runs that can still be resumed. */
+  resumableSessionIds() {
+    return new Set(
+      this.db.prepare(
+        "SELECT DISTINCT session_id FROM runs WHERE session_id IS NOT NULL AND session_id <> '' AND status IN ('interrupted', 'failed')",
+      ).all().map(row => row.session_id),
+    )
   }
 
   activeRuns() {
@@ -560,15 +680,20 @@ export class AuditStore {
     const stamp = nowIso()
     const fingerprint = input.fingerprint
     const existing = this.db
-      .prepare('SELECT id FROM findings WHERE task_id = ? AND fingerprint = ?')
+      .prepare('SELECT id, run_id, title, prompt_id, skill_id FROM findings WHERE task_id = ? AND fingerprint = ?')
       .get(taskId, fingerprint)
     if (existing) {
+      // 重复命中时若本次未能匹配到提示词/Skill，保留原有归属，避免把已有漏洞改成未分类。
+      const promptId = input.prompt_id ?? existing.prompt_id ?? null
+      const skillId = input.skill_id ?? existing.skill_id ?? ''
       this.db.prepare(
-        `UPDATE findings SET description = ?, evidence = ?, recommendation = ?, poc = ?, code_snippet = ?,
-          severity = ?, category = ?, file_path = ?, line_start = ?, line_end = ?, prompt_id = ?, skill_id = ?,
-          updated_at = ?
+        `UPDATE findings SET run_id = ?, title = ?, description = ?, evidence = ?, recommendation = ?, poc = ?,
+          code_snippet = ?, severity = ?, category = ?, file_path = ?, line_start = ?, line_end = ?,
+          prompt_id = ?, skill_id = ?, updated_at = ?
          WHERE id = ?`,
       ).run(
+        input.run_id ?? existing.run_id ?? null,
+        input.title || existing.title,
         input.description ?? '',
         input.evidence ?? '',
         input.recommendation ?? '',
@@ -579,11 +704,17 @@ export class AuditStore {
         input.file_path ?? '',
         input.line_start ?? null,
         input.line_end ?? null,
-        input.prompt_id ?? null,
-        input.skill_id ?? '',
+        promptId,
+        skillId,
         stamp,
         existing.id,
       )
+      // 漏洞归属迁移到最近一次运行后，同步重算旧运行记录里的漏洞数，避免历史计数过时。
+      if (existing.run_id && input.run_id && existing.run_id !== input.run_id) {
+        this.db.prepare(
+          'UPDATE runs SET findings_count = (SELECT COUNT(*) FROM findings WHERE run_id = ?) WHERE id = ?',
+        ).run(existing.run_id, existing.run_id)
+      }
       return { finding: this.getFinding(existing.id), created: false }
     }
     const id = newId('f')
@@ -662,7 +793,13 @@ export class AuditStore {
   }
 
   deleteFinding(id) {
+    const current = this.getFinding(id)
     const result = this.db.prepare('DELETE FROM findings WHERE id = ?').run(id)
+    if (result.changes > 0 && current?.run_id) {
+      this.db.prepare(
+        'UPDATE runs SET findings_count = (SELECT COUNT(*) FROM findings WHERE run_id = ?) WHERE id = ?',
+      ).run(current.run_id, current.run_id)
+    }
     return result.changes > 0
   }
 
@@ -697,6 +834,19 @@ export class AuditStore {
       default_severity: row.default_severity,
       content: row.content,
       builtin: Boolean(row.builtin),
+      enabled: Boolean(row.enabled),
+      sort_order: Number(row.sort_order ?? 0),
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }
+  }
+
+  mapGlobalPrompt(row) {
+    return {
+      id: row.id,
+      name: row.name,
+      content: row.content,
+      audit_mode: row.audit_mode === 'prompts' || row.audit_mode === 'skill' ? row.audit_mode : 'both',
       enabled: Boolean(row.enabled),
       sort_order: Number(row.sort_order ?? 0),
       created_at: row.created_at,
@@ -745,6 +895,7 @@ export class AuditStore {
       created_at: row.created_at,
       updated_at: row.updated_at,
       last_run_at: row.last_run_at,
+      schedule_error: row.schedule_error ?? '',
     }
   }
 

@@ -99,6 +99,11 @@ async function handleApi(req, res, url, route, context) {
     return
   }
 
+  if (resource === 'global-prompts') {
+    await handleGlobalPrompts(req, res, segments, context)
+    return
+  }
+
   if (resource === 'skills') {
     await handleSkills(req, res, segments, context)
     return
@@ -221,10 +226,18 @@ async function handleTasks(req, res, url, segments, context) {
   }
   if (method === 'POST' && action === 'cancel') {
     const running = store.activeRuns().find(run => run.task_id === id)
-    if (!running) throw httpError(400, '该任务没有正在进行的运行')
-    runner.cancel(running.id)
-    sendJson(res, 200, { cancelled: true })
-    return
+    if (running) {
+      runner.cancel(running.id)
+      sendJson(res, 200, { cancelled: true })
+      return
+    }
+    const paused = typeof runner.pausedRun === 'function' ? runner.pausedRun(id) : null
+    if (paused) {
+      runner.cancel(paused.runId)
+      sendJson(res, 200, { cancelled: true })
+      return
+    }
+    throw httpError(400, '该任务没有正在运行或暂停中的运行')
   }
   if (method === 'POST' && action === 'pause') {
     const running = store.activeRuns().find(run => run.task_id === id)
@@ -346,6 +359,9 @@ async function handlePrompts(req, res, segments, context) {
     if (!current) throw httpError(404, '提示词不存在')
     const name = String(body.name ?? current.name).trim()
     if (!name) throw httpError(400, '提示词名称不能为空')
+    if (current.builtin && name !== current.name) {
+      throw httpError(400, '内置提示词名称不可修改，可新建一个自定义提示词')
+    }
     const duplicate = store.getPromptByName(name)
     if (duplicate && duplicate.id !== id) throw httpError(400, '同名提示词已存在')
     const prompt = store.updatePrompt(id, {
@@ -368,6 +384,79 @@ async function handlePrompts(req, res, segments, context) {
   throw httpError(404, '接口不存在')
 }
 
+function resolveGlobalPromptMode(body, fallback = 'both') {
+  if (Array.isArray(body.modes)) {
+    const modes = new Set(body.modes.map(value => String(value).trim().toLowerCase()))
+    if (modes.has('both') || (modes.has('prompts') && modes.has('skill'))) return 'both'
+    if (modes.has('prompts')) return 'prompts'
+    if (modes.has('skill')) return 'skill'
+    return ''
+  }
+  const normalized = String(body.audit_mode ?? fallback).trim().toLowerCase()
+  if (normalized === 'both' || normalized === 'all') return 'both'
+  if (normalized === 'prompts') return 'prompts'
+  if (normalized === 'skill' || normalized === 'skills') return 'skill'
+  return ''
+}
+
+async function handleGlobalPrompts(req, res, segments, context) {
+  const { store } = context
+  const method = req.method ?? 'GET'
+  const id = segments[1]
+
+  if (method === 'GET' && segments.length === 1) {
+    sendJson(res, 200, { globalPrompts: store.listGlobalPrompts() })
+    return
+  }
+  if (method === 'POST' && segments.length === 1) {
+    const body = await readJsonBody(req)
+    const name = String(body.name ?? '').trim()
+    if (!name) throw httpError(400, '全局提示词名称不能为空')
+    if (store.getGlobalPromptByName(name)) throw httpError(400, '同名全局提示词已存在')
+    const content = String(body.content ?? '')
+    if (!content.trim()) throw httpError(400, '全局提示词内容不能为空')
+    const auditMode = resolveGlobalPromptMode(body)
+    if (!auditMode) throw httpError(400, '请至少选择一种适用的审计模式')
+    const globalPrompt = store.createGlobalPrompt({
+      name,
+      content,
+      audit_mode: auditMode,
+      enabled: body.enabled !== false,
+    })
+    sendJson(res, 201, { globalPrompt })
+    return
+  }
+  if (method === 'PUT' && segments.length === 2) {
+    const body = await readJsonBody(req)
+    const current = store.getGlobalPrompt(id)
+    if (!current) throw httpError(404, '全局提示词不存在')
+    const name = String(body.name ?? current.name).trim()
+    if (!name) throw httpError(400, '全局提示词名称不能为空')
+    const duplicate = store.getGlobalPromptByName(name)
+    if (duplicate && duplicate.id !== id) throw httpError(400, '同名全局提示词已存在')
+    const content = body.content === undefined ? current.content : String(body.content)
+    if (!content.trim()) throw httpError(400, '全局提示词内容不能为空')
+    const auditMode = resolveGlobalPromptMode(body, current.audit_mode)
+    if (!auditMode) throw httpError(400, '请至少选择一种适用的审计模式')
+    const globalPrompt = store.updateGlobalPrompt(id, {
+      name,
+      content,
+      audit_mode: auditMode,
+      enabled: body.enabled === undefined ? current.enabled : Boolean(body.enabled),
+    })
+    sendJson(res, 200, { globalPrompt })
+    return
+  }
+  if (method === 'DELETE' && segments.length === 2) {
+    const globalPrompt = store.getGlobalPrompt(id)
+    if (!globalPrompt) throw httpError(404, '全局提示词不存在')
+    store.deleteGlobalPrompt(id)
+    sendJson(res, 200, { deleted: true })
+    return
+  }
+  throw httpError(404, '接口不存在')
+}
+
 async function handleSkills(req, res, segments, context) {
   const { store, invalidateSkills, dataDir } = context
   const method = req.method ?? 'GET'
@@ -382,13 +471,8 @@ async function handleSkills(req, res, segments, context) {
   if (method === 'POST' && id === 'staging' && action === 'file') {
     const body = await readJsonBody(req)
     const base64 = String(body.content ?? '').replace(/^data:[^,]*,/, '')
-    if (!base64) throw httpError(400, '没有收到文件内容')
-    let buffer
-    try {
-      buffer = Buffer.from(base64.replace(/\s+/g, ''), 'base64')
-    } catch {
-      throw httpError(400, '文件内容不是合法的 Base64')
-    }
+    if (!base64.trim()) throw httpError(400, '没有收到文件内容')
+    const buffer = decodeBase64Strict(base64, '文件内容')
     const saved = writeStagedFile(stagedRoot, body.upload_id, body.path, buffer)
     sendJson(res, 201, saved)
     return
@@ -430,13 +514,8 @@ async function handleSkills(req, res, segments, context) {
   if (method === 'POST' && id === 'import-zip') {
     const body = await readJsonBody(req)
     const base64 = String(body.zip ?? body.data ?? '').replace(/^data:[^,]*,/, '')
-    if (!base64) throw httpError(400, '没有收到压缩包内容')
-    let buffer
-    try {
-      buffer = Buffer.from(base64.replace(/\s+/g, ''), 'base64')
-    } catch {
-      throw httpError(400, '压缩包内容不是合法的 Base64')
-    }
+    if (!base64.trim()) throw httpError(400, '没有收到压缩包内容')
+    const buffer = decodeBase64Strict(base64, '压缩包内容')
     if (buffer.length === 0) throw httpError(400, '压缩包内容为空')
     const files = await readArchive(buffer)
     if (files.length === 0) throw httpError(400, '压缩包中没有可读取的文件')
@@ -543,6 +622,15 @@ function importSkillGroups(store, groups, invalidate = () => {}, conflict = '') 
     imported.push({ id: skill.id, name: skill.name })
   }
   return { created, updated, total: groups.length, skills: imported, renamed, dsh_synced: dshSynced }
+}
+
+/** 严格校验并解码 Base64；Buffer.from 对非法字符过于宽松，必须提前拦截。 */
+function decodeBase64Strict(value, label) {
+  const cleaned = String(value ?? '').replace(/\s+/g, '')
+  if (!cleaned || cleaned.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    throw httpError(400, `${label}不是合法的 Base64`)
+  }
+  return Buffer.from(cleaned, 'base64')
 }
 
 /** 规范化前端传来的冲突处理方式，非法值按“未选择”处理。 */
@@ -784,7 +872,8 @@ function handleDirectoryList(res, url) {
     })
     return
   }
-  const target = resolve(raw)
+  const normalized = process.platform === 'win32' && /^[A-Za-z]:$/.test(raw) ? `${raw}\\` : raw
+  const target = resolve(normalized)
   let info
   try {
     info = statSync(target)

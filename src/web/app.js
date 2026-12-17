@@ -10,6 +10,10 @@ const LABELS = {
 }
 
 const PAGE_SIZE = 10
+// Skill 参考文件上传限制：单文件与单次上传合计均不超过 48MB（与服务端暂存/保存校验一致）。
+const MAX_UPLOAD_FILE_BYTES = 48 * 1024 * 1024
+// 导入文件会编码进 JSON 请求体（Base64/转义后体积膨胀），按编码后大小限制在 100MB 以内，低于服务端 128MB 上限。
+const MAX_IMPORT_ENCODED_BYTES = 100 * 1024 * 1024
 
 const state = {
   data: null,
@@ -110,31 +114,75 @@ function progressHtml(run) {
     ? Math.max(0, Math.min(100, Number(progress.percent)))
     : null
   const parts = []
+  let retryBadge = ''
+  const scope = progress.scope && typeof progress.scope === 'object' ? progress.scope : null
   if (progress.stage) parts.push(progress.stage)
-  if (progress.total) parts.push(`类型 ${progress.done ?? 0}/${progress.total}`)
+  if (progress.total) {
+    // Skill 模式只有一个审计单元，直接展示 Skill 名称而不是「类型 0/1」。
+    if (scope?.mode === 'skill') {
+      const skillName = Array.isArray(scope.units) && scope.units[0] ? ` ${scope.units[0]}` : ''
+      parts.push(`Skill${skillName} ${progress.done ?? 0}/${progress.total}`)
+    } else {
+      parts.push(`类型 ${progress.done ?? 0}/${progress.total}`)
+    }
+  }
   if (progress.steps) parts.push(`${progress.steps} 步`)
   if (progress.toolCalls) parts.push(`${progress.toolCalls} 次工具调用`)
   if (progress.findings) parts.push(`${progress.findings} 个漏洞`)
+  const agents = progress.subagents
+  if (agents && (agents.total || agents.running || agents.queued || agents.done || agents.failed)) {
+    let text = `子 agent ${Number(agents.running) || 0}/${Number(agents.total) || 0}`
+    if (Number(agents.queued)) text += `，排队 ${agents.queued}`
+    if (Number(agents.done)) text += `，完成 ${agents.done}`
+    if (Number(agents.failed)) text += `，失败 ${agents.failed}`
+    parts.push(text)
+  }
+  const typeList = Array.isArray(progress.types) ? progress.types : []
+  const failedTypes = typeList
+    .filter(item => item?.status === 'failed')
+    .map(item => String(item?.name ?? ''))
+    .filter(Boolean)
+  if (failedTypes.length) parts.push(`失败类型 ${failedTypes.join('、')}`)
   if (running) {
     const elapsed = runElapsed(run)
     if (elapsed) parts.push(`已运行 ${elapsed}`)
     if (progress.prompt) parts.push(progress.prompt)
     if (progress.retry) {
       const digest = progress.retry
+      // 与后端等待阶段对应：截断续跑、自动继续、失败重启分别展示。
+      const style = digest.truncated
+        ? { badge: '等待续跑', action: '续跑' }
+        : digest.interrupted
+          ? { badge: '等待自动继续', action: '继续' }
+          : { badge: '等待失败重启', action: '重启' }
+      retryBadge = `<span class="badge medium">${esc(style.badge)}</span> `
       let at = ''
       const when = digest.at ? new Date(digest.at) : null
       if (when && !Number.isNaN(when.getTime())) {
         const pad = value => String(value).padStart(2, '0')
-        at = `，${pad(when.getHours())}:${pad(when.getMinutes())} 继续`
+        at = `，${pad(when.getHours())}:${pad(when.getMinutes())} ${style.action}`
       }
-      parts.push(`等待自动续跑 ${digest.attempt ?? '?'}/${digest.limit ?? '?'}${at}`)
+      // 阶段名与徽章已写明等待类型，这里只补充第几次重启与预计时间。
+      parts.push(`第 ${digest.attempt ?? '?'}/${digest.limit ?? '?'} 次${at}`)
+    } else if (progress.retryAttempt) {
+      const current = progress.retryAttempt
+      const badge = current.truncated
+        ? '续跑'
+        : current.interrupted
+          ? '自动继续'
+          : '失败重启'
+      // 重试执行期间保留次数徽章，进度上报改写阶段与 note 后仍能看到第几次重启。
+      retryBadge = `<span class="badge medium">${esc(`${badge} ${current.attempt ?? '?'}/${current.limit ?? '?'}`)}</span> `
     }
   }
+  const metaTitle = typeList.length
+    ? typeList.map(item => `${item?.name ?? '未知'}：${item?.status ?? ''}${item?.note ? `（${item.note}）` : ''}`).join('\n')
+    : ''
   const indeterminate = percent === null && running
   const width = percent === null ? (running ? 35 : 0) : percent
   return `<div class="progress ${esc(run.status)}">
     <div class="progress-bar${indeterminate ? ' indeterminate' : ''}"><span style="width:${width}%"></span></div>
-    <div class="progress-meta">${running && progress.retry ? '<span class="badge medium">等待续跑</span> ' : ''}${esc(parts.join(' · ') || '—')}</div>
+    <div class="progress-meta"${metaTitle ? ` title="${esc(metaTitle)}"` : ''}>${retryBadge}${esc(parts.join(' · ') || '—')}</div>
     ${progress.note ? `<div class="progress-note" title="${esc(progress.note)}">${esc(progress.note)}</div>` : ''}
   </div>`
 }
@@ -188,9 +236,13 @@ function taskLabel(task) {
   return `<span>${esc(task.name)}</span>`
 }
 
+// 弹窗关闭（包括遮罩点击与 Esc）时执行的清理回调，例如清理 Skill 上传暂存目录。
+let modalCleanup = null
+
 function openModal(title, bodyHtml, footHtml, onMount) {
   const overlay = document.getElementById('overlay')
   const modal = document.getElementById('modal')
+  modalCleanup = null
   modal.innerHTML = `
     <div class="modal-head">
       <h2>${esc(title)}</h2>
@@ -205,6 +257,13 @@ function openModal(title, bodyHtml, footHtml, onMount) {
 }
 
 function closeModal() {
+  const cleanup = modalCleanup
+  modalCleanup = null
+  try {
+    cleanup?.()
+  } catch {
+    // 忽略清理异常，弹窗本身仍需正常关闭
+  }
   document.getElementById('overlay').classList.add('hidden')
   document.getElementById('modal').innerHTML = ''
   state.modalOpen = false
@@ -273,7 +332,9 @@ function openDirPicker(startPath, onPick) {
     for (const segment of normalized.split('/').filter(Boolean)) {
       if (!acc && /^[A-Za-z]:$/.test(segment)) acc = `${segment}/`
       else acc = acc ? acc.replace(/\/?$/, '/') + segment : `/${segment}`
-      parts.push({ name: segment, path: acc.replace(/\/$/, '') || '/' })
+      // Windows 盘符根目录需保留盘符后的反斜杠，否则 resolve('D:') 会落到 D 盘当前工作目录。
+      const crumbPath = /^[A-Za-z]:\/$/.test(acc) ? `${segment}:\\` : (acc.replace(/\/$/, '') || '/')
+      parts.push({ name: segment, path: crumbPath })
     }
     if (parts.length === 0) {
       crumbs.textContent = '/'
@@ -394,6 +455,8 @@ function renderCounts() {
   if (!state.data) return
   document.getElementById('count-tasks').textContent = state.data.tasks.length
   document.getElementById('count-findings').textContent = state.data.findings.length
+  const globalPromptCount = document.getElementById('count-global-prompts')
+  if (globalPromptCount) globalPromptCount.textContent = (state.data.globalPrompts ?? []).length
   document.getElementById('count-prompts').textContent = state.data.prompts.length
   document.getElementById('count-skills').textContent = state.data.skills.length
   document.getElementById('count-runs').textContent = state.data.runs.length
@@ -404,6 +467,7 @@ function renderPanel() {
   const render = {
     tasks: renderTasks,
     findings: renderFindings,
+    'global-prompts': renderGlobalPrompts,
     prompts: renderPrompts,
     skills: renderSkills,
     runs: renderRuns,
@@ -422,16 +486,26 @@ function renderTasks() {
   const page = pageOf(tasks, 'tasks')
   const rows = page.items.map(task => {
     const running = task.status === 'running'
-    // 任务状态已变化（暂停/取消完成）时结束等待态，由新状态重建按钮。
-    if (state.taskOps[task.id] && !running) delete state.taskOps[task.id]
-    const pendingOp = running ? state.taskOps[task.id] : null
     const paused = task.status === 'paused'
     const interrupted = task.status === 'interrupted'
-    // 失败的任务只要原会话还在，也支持断点继续。
-    const resumable = paused || interrupted
+    const op = state.taskOps[task.id]
+    // 运行中支持暂停/取消等待态；暂停任务支持取消等待态，其他状态变化后清理残留。
+    const pendingOp = op && ((running && (op === 'pause' || op === 'cancel')) || (paused && op === 'cancel')) ? op : null
+    if (op && !pendingOp) delete state.taskOps[task.id]
+    // 审计范围变更后原会话无法继续，只能重新开始；仅对可恢复状态给出提示。
+    const scopeChanged = Boolean(task.scope_changed)
+    const canResumeBase = paused || interrupted
       || (task.status === 'failed' && Boolean(task.latest_run?.session_id))
-    const promptNames = task.prompt_names.length
-      ? task.prompt_names.map(name => `<span class="badge info">${esc(name)}</span>`).join(' ')
+    const showScopeChanged = scopeChanged && canResumeBase
+    const resumable = !scopeChanged && canResumeBase
+    const needsRestart = scopeChanged && canResumeBase
+    const disabledPromptNames = Array.isArray(task.disabled_prompt_names) ? task.disabled_prompt_names : []
+    const promptBadges = [
+      ...task.prompt_names.map(name => `<span class="badge info">${esc(name)}</span>`),
+      ...disabledPromptNames.map(name => `<span class="badge ignored" title="该提示词已禁用，不会纳入审计">${esc(name)}（已禁用）</span>`),
+    ]
+    const promptNames = promptBadges.length
+      ? promptBadges.join(' ')
       : '<span class="path">未选择提示词</span>'
     const scope = task.audit_mode === 'skill'
       ? (task.skill_name
@@ -445,16 +519,20 @@ function renderTasks() {
       <td class="title-cell">${taskLabel(task)}<small>${esc(task.repo_path)}</small></td>
       <td>${scope}</td>
       <td class="nowrap">${schedule}</td>
-      <td>${badge(task.status, LABELS.taskStatus[task.status] ?? task.status)}${task.enabled ? '' : ' <span class="path">调度停用</span>'}</td>
+      <td>${badge(task.status, LABELS.taskStatus[task.status] ?? task.status)}${task.enabled ? '' : ' <span class="path">调度停用</span>'}${showScopeChanged ? '<small class="path" title="审计范围已变更，原会话无法继续，只能重新开始">范围已变更</small>' : ''}${task.schedule_error ? `<small class="path" style="display:block;color:#b42318" title="${esc(task.schedule_error)}">调度异常：${esc(String(task.schedule_error).slice(0, 40))}</small>` : ''}</td>
       <td>${progressHtml(task.latest_run)}</td>
       <td class="nowrap">${task.finding_stats.total} 个 / 待确认 ${task.finding_stats.open}</td>
       <td class="nowrap">${esc(fmtDate(task.last_run_at))}</td>
       <td class="nowrap"><div class="btn-group">
         ${running
           ? `<button class="btn small" data-action="pause-task" data-id="${task.id}" ${pendingOp ? 'disabled' : ''}>${pendingOp === 'pause' ? '暂停中…' : '暂停'}</button><button class="btn small danger" data-action="cancel-task" data-id="${task.id}" ${pendingOp ? 'disabled' : ''}>${pendingOp === 'cancel' ? '取消中…' : '取消'}</button>`
-          : resumable
+          : `${resumable
             ? `<button class="btn small primary" data-action="resume-task" data-id="${task.id}">继续</button><button class="btn small" data-action="run-task" data-id="${task.id}">重新开始</button>`
-            : `<button class="btn small primary" data-action="run-task" data-id="${task.id}">运行</button>`}
+            : needsRestart
+              ? `<button class="btn small primary" data-action="run-task" data-id="${task.id}" title="审计范围已变更，原会话无法继续，只能重新开始">重新开始</button>`
+              : `<button class="btn small primary" data-action="run-task" data-id="${task.id}">运行</button>`}${paused
+            ? `<button class="btn small danger" data-action="cancel-task" data-id="${task.id}" ${pendingOp ? 'disabled' : ''}>${pendingOp === 'cancel' ? '取消中…' : '取消'}</button>`
+            : ''}`}
         <button class="btn small" data-action="edit-task" data-id="${task.id}">编辑</button>
         <button class="btn small" data-action="report-task" data-id="${task.id}">导出报告</button>
         <button class="btn small" data-action="toggle-task" data-id="${task.id}" data-enabled="${task.enabled ? '1' : '0'}">${task.enabled ? '停用调度' : '启用调度'}</button>
@@ -528,6 +606,38 @@ function renderFindings() {
     ${page.total === 0
       ? `<div class="empty"><strong>没有匹配的漏洞</strong>运行审计任务后，Agent 上报的漏洞会出现在这里。</div>`
       : `<div class="table-wrap"><table class="resizable" data-table="findings"><thead><tr><th>级别</th><th>漏洞</th><th>位置</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>${pagerHtml('findings', page)}`}`
+}
+
+function globalPromptModeLabel(mode) {
+  if (mode === 'prompts') return '仅漏洞提示词模式'
+  if (mode === 'skill') return '仅 Skill 模式'
+  return '漏洞提示词 + Skill 模式'
+}
+
+function renderGlobalPrompts() {
+  const list = Array.isArray(state.data.globalPrompts) ? state.data.globalPrompts : []
+  const cards = list.map(item => `<div class="prompt-card">
+    <header>
+      <h3>${esc(item.name)}</h3>
+      <div>${badge('info', item.enabled ? '启用' : '禁用', item.enabled ? 'verified' : 'ignored')}</div>
+    </header>
+    <div class="meta"><span>适用：${esc(globalPromptModeLabel(item.audit_mode))}</span></div>
+    <div class="preview">${esc(String(item.content ?? '').slice(0, 260))}</div>
+    <footer>
+      <button class="btn small" data-action="edit-global-prompt" data-id="${item.id}">编辑</button>
+      <button class="btn small" data-action="toggle-global-prompt" data-id="${item.id}" data-enabled="${item.enabled ? '1' : '0'}">${item.enabled ? '禁用' : '启用'}</button>
+      <button class="btn small danger" data-action="delete-global-prompt" data-id="${item.id}">删除</button>
+    </footer>
+  </div>`).join('')
+
+  return `
+    <div class="panel-head">
+      <div><h2>全局提示词</h2><div class="sub">启用后会在创建对应模式的任务时自动附加到审计指令中并要求模型强制遵守；漏洞提示词模式只注入适用于该模式的全局提示词，Skill 模式只注入适用于 Skill 模式的全局提示词。</div></div>
+      <div class="panel-actions">
+        <button class="btn primary" data-action="new-global-prompt">新建全局提示词</button>
+      </div>
+    </div>
+    <div class="panel-body"><div class="prompt-grid">${cards || '<div class="empty"><strong>暂无全局提示词</strong>新建并启用后，会在对应审计模式创建任务时自动注入审计指令。</div>'}</div></div>`
 }
 
 function renderPrompts() {
@@ -613,9 +723,13 @@ function renderRuns() {
       ${run.status === 'running'
         ? `<button class="btn small" data-action="pause-run" data-id="${run.id}">暂停</button><button class="btn small danger" data-action="cancel-run" data-id="${run.id}">取消</button>`
         : run.status === 'paused'
-          ? `<button class="btn small primary" data-action="resume-run" data-id="${run.id}">继续</button><button class="btn small danger" data-action="cancel-run" data-id="${run.id}">取消</button>`
+          ? (run.scope_changed
+              ? `<span class="path" title="审计范围已变更，原会话无法继续，请在任务页重新开始">范围已变更，无法继续</span><button class="btn small danger" data-action="cancel-run" data-id="${run.id}">取消</button>`
+              : `<button class="btn small primary" data-action="resume-run" data-id="${run.id}">继续</button><button class="btn small danger" data-action="cancel-run" data-id="${run.id}">取消</button>`)
           : run.status === 'interrupted' || (run.status === 'failed' && run.session_id)
-            ? `<button class="btn small primary" data-action="resume-run" data-id="${run.id}">断点继续</button><button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`
+            ? (run.scope_changed
+                ? `<span class="path" title="审计范围已变更，原会话无法继续，请在任务页重新开始">范围已变更，无法继续</span><button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`
+                : `<button class="btn small primary" data-action="resume-run" data-id="${run.id}">断点继续</button><button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`)
             : `<button class="btn small danger" data-action="delete-run" data-id="${run.id}">删除</button>`}
     </div></td>
   </tr>`).join('')
@@ -1077,12 +1191,18 @@ async function openTaskModal(task) {
       .map(skill => `<option value="${skill.id}" ${skill.id === currentSkillId ? 'selected' : ''}>${esc(skill.name)}</option>`),
   ].join('')
   const enabledPrompts = prompts.filter(prompt => prompt.enabled)
-  const promptList = enabledPrompts.length === 0
+  // 已禁用但任务原本选中的提示词也要显示为只读勾选项，保存时保留，避免静默丢失选择。
+  const disabledSelected = prompts.filter(prompt => !prompt.enabled && selected.has(prompt.id))
+  const promptOptions = [...enabledPrompts, ...disabledSelected]
+  const promptList = promptOptions.length === 0
     ? '<div class="path">暂无启用的提示词，请先在「审计提示词」中启用或创建。</div>'
-    : enabledPrompts.map(prompt => `<label class="prompt-item ${selected.has(prompt.id) ? 'selected' : ''}" data-prompt-id="${prompt.id}">
-        <input type="checkbox" value="${prompt.id}" ${selected.has(prompt.id) ? 'checked' : ''}>
-        <span><span class="name">${esc(prompt.name)}</span><br><span class="meta">${esc(prompt.category || '未分类')} · ${esc(LABELS.severity[prompt.default_severity] ?? prompt.default_severity)}</span></span>
-      </label>`).join('')
+    : promptOptions.map(prompt => {
+        const disabled = !prompt.enabled
+        return `<label class="prompt-item ${selected.has(prompt.id) ? 'selected' : ''}${disabled ? ' disabled' : ''}" data-prompt-id="${prompt.id}"${disabled ? ' title="该提示词已禁用，保存任务时将保留其选择"' : ''}>
+        <input type="checkbox" value="${prompt.id}" ${selected.has(prompt.id) ? 'checked' : ''} ${disabled ? 'disabled data-prompt-disabled="1"' : ''}>
+        <span><span class="name">${esc(prompt.name)}</span><br><span class="meta">${disabled ? '已禁用 · ' : ''}${esc(prompt.category || '未分类')} · ${esc(LABELS.severity[prompt.default_severity] ?? prompt.default_severity)}</span></span>
+      </label>`
+      }).join('')
 
   const models = await ensureModels()
   const repoPath = task?.repo_path ?? ''
@@ -1184,7 +1304,7 @@ async function openTaskModal(task) {
       // not applicable and must not be selectable.
       const promptPanel = modal.querySelector('[data-mode-panel="prompts"]')
       promptPanel?.querySelectorAll('input').forEach(input => {
-        input.disabled = mode === 'skill'
+        input.disabled = mode === 'skill' || input.dataset.promptDisabled === '1'
       })
     }
     modeRadios.forEach(radio => radio.addEventListener('change', syncMode))
@@ -1194,13 +1314,16 @@ async function openTaskModal(task) {
       item.addEventListener('click', event => {
         if (event.target.tagName !== 'INPUT') event.preventDefault()
         const input = item.querySelector('input')
+        if (input.disabled) return
         if (event.target.tagName !== 'INPUT') input.checked = !input.checked
         item.classList.toggle('selected', input.checked)
       })
     })
     const setAllPrompts = checked => {
       modal.querySelectorAll('.prompt-item').forEach(item => {
-        item.querySelector('input').checked = checked
+        const input = item.querySelector('input')
+        if (input.dataset.promptDisabled === '1') return
+        input.checked = checked
         item.classList.toggle('selected', checked)
       })
     }
@@ -1269,11 +1392,29 @@ async function openTaskModal(task) {
       }
       if (scheduleType === 'cron') payload.schedule_cron = String(data.get('schedule_cron') ?? '').trim()
       if (scheduleType === 'interval') payload.interval_minutes = Number(data.get('interval_minutes'))
+      const scopeChanged = Boolean(task) && (
+        payload.audit_mode !== task.audit_mode
+        || payload.skill_id !== (task.skill_id ?? '')
+        || payload.subagent_audit !== Boolean(task.subagent_audit)
+        || (payload.audit_mode === 'prompts' && (
+          payload.prompt_ids.length !== (task.prompt_ids ?? []).length
+          || payload.prompt_ids.some(promptId => !(task.prompt_ids ?? []).includes(promptId))
+        ))
+      )
       try {
         if (task) await api(`/tasks/${task.id}`, { method: 'PUT', body: payload })
         else await api('/tasks', { method: 'POST', body: payload })
         closeModal()
-        toast(task ? '任务已更新' : '任务已创建')
+        const resumableBefore = task && (
+          task.status === 'paused'
+          || task.status === 'interrupted'
+          || (task.status === 'failed' && Boolean(task.latest_run?.session_id))
+        )
+        if (task && scopeChanged && resumableBefore) {
+          toast('任务已更新；审计范围已变更，原运行无法继续，请重新开始')
+        } else {
+          toast(task ? '任务已更新' : '任务已创建')
+        }
         await load({ silent: true })
       } catch (error) {
         toast(error.message, true)
@@ -1286,13 +1427,23 @@ function openReportModal(task) {
   const formatButtons = ['markdown', 'html', 'json']
     .map(format => `<button class="btn" data-format="${format}" type="button">${format === 'markdown' ? 'Markdown' : format.toUpperCase()}</button>`)
     .join('')
+  const skillButtons = task.has_skill_report
+    ? ['markdown', 'html', 'json']
+      .map(format => `<button class="btn" data-skill-format="${format}" type="button">${format === 'markdown' ? 'Markdown' : format.toUpperCase()}</button>`)
+      .join('')
+    : ''
   const body = `
     <p class="prose">任务审计到一半也可导出标准报告：报告包含当前已发现的漏洞，尚未审计的范围以空章节保留。</p>
     <div class="report-group">
       <div class="group-head">标准审计报告</div>
       <div class="btn-group">${formatButtons}</div>
       <div class="hint">统一格式，包含报告信息、执行摘要、覆盖范围、漏洞详情、PoC 请求包与运行历史。</div>
-    </div>`
+    </div>
+    ${task.has_skill_report ? `<div class="report-group">
+      <div class="group-head">Skill 报告（归档）</div>
+      <div class="btn-group">${skillButtons}</div>
+      <div class="hint">最近一次由 Skill 规定格式提交并归档的报告原文。</div>
+    </div>` : ''}`
   const foot = `<button class="btn ghost" data-cancel="1" type="button">关闭</button>`
   openModal(`导出报告 · ${task.name}`, body, foot, modal => {
     modal.querySelector('[data-cancel]')?.addEventListener('click', closeModal)
@@ -1302,6 +1453,14 @@ function openReportModal(task) {
         closeModal()
         download(`${API}/tasks/${task.id}/report?format=${format}&type=standard`)
         toast(`已开始导出报告（${format}）`)
+      })
+    })
+    modal.querySelectorAll('[data-skill-format]').forEach(button => {
+      button.addEventListener('click', () => {
+        const format = button.dataset.skillFormat
+        closeModal()
+        download(`${API}/tasks/${task.id}/report?format=${format}&type=skill`)
+        toast(`已开始导出 Skill 报告（${format}）`)
       })
     })
   })
@@ -1361,7 +1520,7 @@ function openFindingModal(finding) {
 function openPromptModal(prompt) {
   const body = `
     <form id="prompt-form" class="form-grid">
-      <div class="field"><label>名称 *</label><input name="name" required maxlength="120" value="${esc(prompt?.name ?? '')}" placeholder="例如：SQL 注入"></div>
+      <div class="field"><label>名称 *</label><input name="name" required maxlength="120" value="${esc(prompt?.name ?? '')}" placeholder="例如：SQL 注入" ${prompt?.builtin ? 'readonly title="内置提示词名称不可修改"' : ''}>${prompt?.builtin ? '<div class="hint">内置提示词名称用于后续版本更新内置模板，不可修改。</div>' : ''}</div>
       <div class="field"><label>分类</label><input name="category" value="${esc(prompt?.category ?? '')}" placeholder="例如：注入"></div>
       <div class="field"><label>默认严重级别</label><select name="default_severity">
         ${Object.entries(LABELS.severity).map(([value, label]) => `<option value="${value}" ${(prompt?.default_severity ?? 'medium') === value ? 'selected' : ''}>${label}</option>`).join('')}
@@ -1412,6 +1571,68 @@ function openPromptModal(prompt) {
   })
 }
 
+function openGlobalPromptModal(globalPrompt) {
+  const mode = globalPrompt?.audit_mode === 'prompts'
+    ? 'prompts'
+    : globalPrompt?.audit_mode === 'skill'
+      ? 'skill'
+      : 'both'
+  const body = `
+    <form id="global-prompt-form" class="form-grid">
+      <div class="field full"><label>名称 *</label><input name="name" required maxlength="120" value="${esc(globalPrompt?.name ?? '')}" placeholder="例如：输出语言与 PoC 强制要求"></div>
+      <div class="field full">
+        <label>适用审计模式 *</label>
+        <div class="btn-group" style="gap:16px">
+          <label class="checkbox-line"><input type="checkbox" name="mode_prompts" ${mode === 'prompts' || mode === 'both' ? 'checked' : ''}> 漏洞提示词模式</label>
+          <label class="checkbox-line"><input type="checkbox" name="mode_skill" ${mode === 'skill' || mode === 'both' ? 'checked' : ''}> Skill 模式</label>
+        </div>
+        <div class="hint">可同时勾选两种模式。创建任务时只会组合与当前任务审计模式匹配且已启用的全局提示词。</div>
+      </div>
+      <div class="field full"><label>全局提示词内容 *</label><textarea name="content" rows="12" required placeholder="例如：所有审计结论与漏洞描述必须使用简体中文；发现高危及以上漏洞必须给出完整 HTTP PoC 与 curl 命令；禁止修改被审计仓库中的任何文件…">${esc(globalPrompt?.content ?? '')}</textarea><div class="hint">这段内容会与任务审计指令一并发送给模型，作为强制遵守的最高优先级要求。</div></div>
+      <div class="field full"><label class="checkbox-line"><input type="checkbox" name="enabled" ${globalPrompt?.enabled === false ? '' : 'checked'}> 启用</label></div>
+    </form>`
+  const foot = `
+    ${globalPrompt ? '<button class="btn danger" data-delete="1" type="button">删除</button>' : ''}
+    <button class="btn ghost" data-cancel="1" type="button">取消</button>
+    <button class="btn primary" type="submit" form="global-prompt-form">${globalPrompt ? '保存' : '创建'}</button>`
+  openModal(globalPrompt ? '编辑全局提示词' : '新建全局提示词', body, foot, modal => {
+    modal.querySelector('[data-cancel]')?.addEventListener('click', closeModal)
+    modal.querySelector('[data-delete]')?.addEventListener('click', async () => {
+      if (!confirm(`确定删除全局提示词「${globalPrompt.name}」？`)) return
+      try {
+        await api(`/global-prompts/${globalPrompt.id}`, { method: 'DELETE' })
+        closeModal()
+        toast('全局提示词已删除')
+        await load({ silent: true })
+      } catch (error) {
+        toast(error.message, true)
+      }
+    })
+    modal.querySelector('#global-prompt-form').addEventListener('submit', async event => {
+      event.preventDefault()
+      const data = new FormData(event.target)
+      const usePrompts = data.get('mode_prompts') === 'on'
+      const useSkill = data.get('mode_skill') === 'on'
+      if (!usePrompts && !useSkill) return toast('请至少选择一种适用的审计模式', true)
+      const payload = {
+        name: String(data.get('name') ?? '').trim(),
+        content: String(data.get('content') ?? ''),
+        audit_mode: usePrompts && useSkill ? 'both' : usePrompts ? 'prompts' : 'skill',
+        enabled: data.get('enabled') === 'on',
+      }
+      try {
+        if (globalPrompt) await api(`/global-prompts/${globalPrompt.id}`, { method: 'PUT', body: payload })
+        else await api('/global-prompts', { method: 'POST', body: payload })
+        closeModal()
+        toast(globalPrompt ? '全局提示词已保存' : '全局提示词已创建')
+        await load({ silent: true })
+      } catch (error) {
+        toast(error.message, true)
+      }
+    })
+  })
+}
+
 async function openSkillModal(skillId) {
   let skill = null
   if (skillId) {
@@ -1435,7 +1656,7 @@ async function openSkillModal(skillId) {
           <button type="button" class="btn small" id="skill-ref-upload">上传文件</button>
           <input type="file" id="skill-ref-upload-input" class="hidden-input" multiple>
         </div>
-        <div class="hint">上传后默认放在 references/ 下，也可以直接在路径框里填写相对目录（如 references/lib/app.jar、assets/icons/a.png），目录不存在会自动创建。文本文件可直接编辑；二进制文件（含 .jar、.zip）先存到临时目录，点保存时再一并写入 Skill 和 DSH。</div>
+        <div class="hint">上传后默认放在 references/ 下，也可以直接在路径框里填写相对目录（如 references/lib/app.jar、assets/icons/a.png），目录不存在会自动创建。文本文件可直接编辑；二进制文件（含 .jar、.zip）先存到临时目录，点保存时再一并写入 Skill 和 DSH。单个文件与单次上传合计均不超过 48MB，超限请压缩或拆分后上传。</div>
       </div>
       <div class="field full"><label class="checkbox-line"><input type="checkbox" name="enabled" ${skill?.enabled === false ? '' : 'checked'}> 启用</label></div>
     </form>`
@@ -1459,6 +1680,7 @@ async function openSkillModal(skillId) {
       stagingId = ''
       fetch(`${API}/skills/staging/${id}`, { method: 'DELETE', cache: 'no-store' }).catch(() => {})
     }
+    modalCleanup = dropStaging
     modal.querySelector('#skill-ref-add')?.addEventListener('click', () => {
       refs.insertAdjacentHTML('beforeend', refRow({ path: '', content: '' }))
     })
@@ -1473,6 +1695,12 @@ async function openSkillModal(skillId) {
       )
       let added = 0
       try {
+        const tooLarge = picked.find(file => (Number(file.size) || 0) > MAX_UPLOAD_FILE_BYTES)
+        if (tooLarge) throw new Error(`文件「${tooLarge.name}」超过 48MB，请压缩或拆分后再上传`)
+        const pickedBytes = picked.reduce((sum, file) => sum + (Number(file.size) || 0), 0)
+        if (pickedBytes > MAX_UPLOAD_FILE_BYTES) {
+          throw new Error('单次上传文件合计不能超过 48MB，请分批添加或压缩后再上传')
+        }
         for (const file of picked) {
           const name = file.name || 'file'
           const path = uniqueRefPath(`references/${name}`, used)
@@ -1572,10 +1800,22 @@ async function openSkillModal(skillId) {
         stagingId = ''
         closeModal()
         const renamed = !skill && saved?.skill?.name && saved.skill.name !== requestedName
-        if (renamed) toast(`已创建，重命名为「${saved.skill.name}」`)
-        else if (applied === 'overwrite') toast(`已全量更新 Skill「${saved.skill.name}」`)
-        else if (saved?.dsh?.synced) toast(`已保存，并同步为会话命令 /${saved.dsh.name}`)
-        else toast(skill ? 'Skill 已保存' : 'Skill 已创建')
+        const baseMessage = renamed
+          ? `已创建，重命名为「${saved.skill.name}」`
+          : applied === 'overwrite'
+            ? `已全量更新 Skill「${saved.skill.name}」`
+            : (skill ? 'Skill 已保存' : 'Skill 已创建')
+        const dsh = saved?.dsh ?? null
+        const syncLabels = {
+          'invalid-name': '名称需为 kebab-case（小写字母、数字与连字符），无法同步为会话命令',
+          'missing-description': '缺少 description，无法同步为会话命令',
+          conflict: '与已有同名 Skill 冲突，未同步为会话命令',
+          disabled: 'Skill 已禁用，未同步为会话命令',
+          'io-error': '写入 DSH 目录失败，未同步为会话命令',
+        }
+        if (dsh?.synced) toast(`${baseMessage}，并同步为会话命令 /${dsh.name}`)
+        else if (dsh?.reason) toast(`${baseMessage}；${syncLabels[dsh.reason] ?? `未同步为会话命令：${dsh.reason}`}`, dsh.reason !== 'disabled')
+        else toast(baseMessage)
         await load({ silent: true })
       } catch (error) {
         toast(error.message, true)
@@ -1723,7 +1963,7 @@ function openSkillImportModal() {
       </div>
     </div>
     <div class="field"><label>或直接粘贴 SKILL.md 内容</label><textarea id="skill-import-text" placeholder="---&#10;name: web-vuln-audit&#10;description: ...&#10;---&#10;&#10;# 审计流程"></textarea></div>
-    <div class="hint">支持标准 SKILL.md + references/ 目录、ZIP/RAR 压缩包；目录与压缩包内的所有文件都会导入，二进制文件（如 .jar）保留原样、编辑时不预览内容。遇到同名 Skill 会弹框选择更新内容或重命名添加。</div>
+    <div class="hint">支持标准 SKILL.md + references/ 目录、ZIP/RAR 压缩包；目录与压缩包内的所有文件都会导入，二进制文件（如 .jar）保留原样、编辑时不预览内容。单个参考文件及单个 Skill 参考文件合计不超过 48MB，超限请压缩或拆分后导入。遇到同名 Skill 会弹框选择更新内容或重命名添加。</div>
   </div>`
   const foot = `<button class="btn ghost" data-cancel="1" type="button">取消</button><button class="btn primary" id="skill-import-submit" type="button">导入</button>`
   openModal('导入审计 Skill', body, foot, modal => {
@@ -1786,13 +2026,16 @@ function openSkillImportModal() {
         })
       }
       const payload = []
-      let totalBytes = 0
+      const encoder = new TextEncoder()
+      let encodedBytes = 0
       for (const item of files) {
         const entry = await readImportFile(item.file, item.path)
         if (!entry) continue
-        totalBytes += Number(item.file.size) || entry.size || entry.content.length
-        if (totalBytes > 100 * 1024 * 1024) {
-          throw new Error('所选内容超过 100MB，请分批导入，或打包成 ZIP / RAR 后再导入')
+        encodedBytes += entry.encoding === BINARY_ENCODING
+          ? String(entry.content).length
+          : encoder.encode(String(entry.content)).length
+        if (encodedBytes > MAX_IMPORT_ENCODED_BYTES) {
+          throw new Error('所选内容编码后超过 100MB（请求体上限约 128MB），请分批导入，或打包成 ZIP / RAR 后再导入')
         }
         payload.push(entry)
       }
@@ -1935,12 +2178,15 @@ function openImportModal() {
 function openExportTaskPicker() {
   const tasks = state.data.tasks
   const options = tasks.map(task =>
-    `<option value="${task.id}">${esc(task.name)} — 标准报告（${esc(LABELS.taskStatus[task.status] ?? task.status)} · ${esc(task.id)})</option>`,
+    `<option value="${task.id}">${esc(task.name)}（${esc(LABELS.taskStatus[task.status] ?? task.status)} · ${esc(task.id)}${task.has_skill_report ? ' · 含 Skill 报告' : ''}）</option>`,
   ).join('')
   const body = tasks.length === 0
     ? '<div class="empty">暂无任务可导出。</div>'
     : `<div class="field"><label>选择任务</label><select id="export-task">${options}</select>
         <div class="hint">标准报告在任何阶段都可导出；审计进行中导出时，尚未审计的范围以空章节保留。</div></div>
+      <div class="field"><label>报告类型</label><select id="export-type">
+        <option value="standard">标准审计报告</option>
+      </select></div>
       <div class="field"><label>导出格式</label><select id="export-format">
         <option value="markdown">Markdown</option>
         <option value="html">HTML</option>
@@ -1949,12 +2195,24 @@ function openExportTaskPicker() {
   const foot = `<button class="btn ghost" data-cancel="1" type="button">取消</button><button class="btn primary" id="export-go" type="button" ${tasks.length === 0 ? 'disabled' : ''}>导出</button>`
   openModal('导出审计报告', body, foot, modal => {
     modal.querySelector('[data-cancel]')?.addEventListener('click', closeModal)
+    const taskSelect = modal.querySelector('#export-task')
+    const typeSelect = modal.querySelector('#export-type')
+    const syncTypes = () => {
+      if (!taskSelect || !typeSelect) return
+      const selected = tasks.find(item => item.id === taskSelect.value)
+      const previous = typeSelect.value
+      typeSelect.innerHTML = `<option value="standard">标准审计报告</option>${selected?.has_skill_report ? '<option value="skill">Skill 报告（归档）</option>' : ''}`
+      if (previous === 'skill' && selected?.has_skill_report) typeSelect.value = 'skill'
+    }
+    taskSelect?.addEventListener('change', syncTypes)
+    syncTypes()
     modal.querySelector('#export-go')?.addEventListener('click', () => {
-      const id = modal.querySelector('#export-task').value
+      const id = taskSelect.value
       const format = modal.querySelector('#export-format').value
+      const type = typeSelect?.value === 'skill' ? 'skill' : 'standard'
       closeModal()
-      download(`${API}/tasks/${id}/report?format=${format}&type=standard`)
-      toast(`已开始导出报告（${format}）`)
+      download(`${API}/tasks/${id}/report?format=${format}&type=${type}`)
+      toast(type === 'skill' ? `已开始导出 Skill 报告（${format}）` : `已开始导出报告（${format}）`)
     })
   })
 }
@@ -1966,6 +2224,7 @@ async function handleAction(action, target) {
   const task = state.data.tasks.find(item => item.id === id)
   const finding = state.data.findings.find(item => item.id === id)
   const prompt = state.data.prompts.find(item => item.id === id)
+  const globalPrompt = (state.data.globalPrompts ?? []).find(item => item.id === id)
   const skill = state.data.skills.find(item => item.id === id)
 
   if (action === 'new-task') return openTaskModal(null)
@@ -1976,6 +2235,8 @@ async function handleAction(action, target) {
   }
   if (action === 'edit-task' && task) return openTaskModal(task)
   if (action === 'report-task' && task) return openReportModal(task)
+  if (action === 'new-global-prompt') return openGlobalPromptModal(null)
+  if (action === 'edit-global-prompt' && globalPrompt) return openGlobalPromptModal(globalPrompt)
   if (action === 'new-prompt') return openPromptModal(null)
   if (action === 'edit-prompt' && prompt) return openPromptModal(prompt)
   if (action === 'import-prompts') return openImportModal()
@@ -2134,6 +2395,30 @@ async function handleAction(action, target) {
     }
     return
   }
+  if (action === 'toggle-global-prompt' && globalPrompt) {
+    try {
+      await api(`/global-prompts/${globalPrompt.id}`, {
+        method: 'PUT',
+        body: { enabled: target.dataset.enabled !== '1' },
+      })
+      toast(target.dataset.enabled === '1' ? '全局提示词已禁用' : '全局提示词已启用')
+      await load({ silent: true })
+    } catch (error) {
+      toast(error.message, true)
+    }
+    return
+  }
+  if (action === 'delete-global-prompt' && globalPrompt) {
+    if (!confirm(`确定删除全局提示词「${globalPrompt.name}」？`)) return
+    try {
+      await api(`/global-prompts/${globalPrompt.id}`, { method: 'DELETE' })
+      toast('全局提示词已删除')
+      await load({ silent: true })
+    } catch (error) {
+      toast(error.message, true)
+    }
+    return
+  }
   if (action === 'toggle-prompt' && prompt) {
     try {
       await api(`/prompts/${prompt.id}`, {
@@ -2275,7 +2560,12 @@ function bindEvents() {
 async function poll() {
   if (document.hidden || state.modalOpen || state.promptDragging || document.body.classList.contains('col-resizing')) return
   const active = document.activeElement
-  if (active && active.closest('#panel') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) return
+  if (active && active.closest('#panel') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) {
+    // 搜索框与筛选条件可以在刷新后恢复焦点继续轮询；设置表单等正在编辑的输入仍暂停刷新。
+    if (active.dataset.search) state.keepFocus = `search:${active.dataset.search}`
+    else if (active.dataset.filter) state.keepFocus = `filter:${active.dataset.filter}`
+    else return
+  }
   await load({ silent: true })
 }
 

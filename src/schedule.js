@@ -5,6 +5,8 @@ const MONTH_NAMES = {
   jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
 }
 const DAY_NAMES = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }
+// 最长可能间隔是跨世纪非闰年的两次 2 月 29 日（约 8 年），扫描窗口需覆盖。
+const MAX_CRON_DAYS = 366 * 8 + 1
 
 /** Validate a five-field cron expression. Returns null when valid. */
 export function validateCron(expression) {
@@ -23,6 +25,10 @@ export function validateCron(expression) {
     } catch (error) {
       return `Cron 第 ${index + 1} 个字段无效：${error.message}`
     }
+  }
+  // 字段都合法但日历上不存在（例如 2 月 31 日）时也直接拒绝，避免任务保存后永不触发。
+  if (!nextCronDate(expression)) {
+    return 'Cron 表达式没有可执行的日期，请检查日期与月份的搭配'
   }
   return null
 }
@@ -70,10 +76,19 @@ export function nextCronDate(expression, from = new Date()) {
   const start = new Date(from)
   start.setSeconds(0, 0)
   start.setMinutes(start.getMinutes() + 1)
+  // 标准 cron 语义：日字段与周字段都受限（非 * 开头）时取并集（OR），否则取交集。
+  const dayStar = fields[2].trim().startsWith('*')
+  const weekStar = fields[4].trim().startsWith('*')
 
-  for (let dayOffset = 0; dayOffset < 732; dayOffset += 1) {
+  for (let dayOffset = 0; dayOffset < MAX_CRON_DAYS; dayOffset += 1) {
     const day = new Date(start.getFullYear(), start.getMonth(), start.getDate() + dayOffset)
-    if (!monthMatcher(day.getMonth() + 1) || !dayMatcher(day.getDate()) || !weekdayMatcher(day.getDay())) continue
+    // 周几字段允许 0-7，7 与 0 都代表周日（Date.getDay() 只返回 0-6）。
+    const dayMatch = dayMatcher(day.getDate())
+    const weekMatch = weekdayMatcher(day.getDay()) || (day.getDay() === 0 && weekdayMatcher(7))
+    const dayOk = dayStar || weekStar
+      ? dayMatch && weekMatch
+      : dayMatch || weekMatch
+    if (!monthMatcher(day.getMonth() + 1) || !dayOk) continue
     const startHour = dayOffset === 0 ? start.getHours() : 0
     for (let hour = startHour; hour < 24; hour += 1) {
       if (!hourMatcher(hour)) continue
@@ -101,6 +116,10 @@ function buildPart(part, min, max, names) {
     if (!/^\d+$/.test(text)) throw new Error(`无法识别的值 "${raw}"`)
     return Number(text)
   }
+  const ensure = value => {
+    if (value < min || value > max) throw new Error(`取值 ${value} 超出 ${min}-${max}`)
+    return value
+  }
 
   const stepMatch = part.match(/^(\*|[\d]+(?:-[\d]+)?)\/(\d+)$/)
   if (stepMatch) {
@@ -110,22 +129,25 @@ function buildPart(part, min, max, names) {
     if (base === '*') {
       return value => (value - min) % step === 0 && value >= min && value <= max
     }
-    const [low, high] = base.split('-').map(resolve)
-    if (high === undefined) {
+    const [lowRaw, highRaw] = base.split('-')
+    const low = ensure(resolve(lowRaw))
+    if (highRaw === undefined) {
       return value => value >= low && value <= max && (value - low) % step === 0
     }
+    const high = ensure(resolve(highRaw))
+    if (low > high) throw new Error(`范围 ${part} 起点大于终点`)
     return value => value >= low && value <= high && (value - low) % step === 0
   }
 
   const rangeMatch = part.match(/^([\d]+|[\w]+)-([\d]+|[\w]+)$/)
   if (rangeMatch) {
-    const low = resolve(rangeMatch[1])
-    const high = resolve(rangeMatch[2])
+    const low = ensure(resolve(rangeMatch[1]))
+    const high = ensure(resolve(rangeMatch[2]))
     if (low > high) throw new Error(`范围 ${part} 起点大于终点`)
     return value => value >= low && value <= high
   }
 
-  const single = resolve(part)
+  const single = ensure(resolve(part))
   return value => value === single
 }
 
@@ -153,6 +175,10 @@ export function applySchedule(input, previous = {}) {
     const raw = input.schedule_at ?? previous.schedule_at
     const date = new Date(raw)
     if (Number.isNaN(date.getTime())) throw new Error('请选择有效的执行时间')
+    // 停用任务时允许保留已过期的历史时间，否则过期单次任务将无法停用。
+    if (input.enabled !== false && date.getTime() <= Date.now()) {
+      throw new Error('执行时间必须晚于当前时间')
+    }
     Object.assign(schedule, {
       schedule_at: date.toISOString(),
       schedule_cron: null,
@@ -166,11 +192,13 @@ export function applySchedule(input, previous = {}) {
     const expression = String(input.schedule_cron ?? previous.schedule_cron ?? '').trim()
     const error = validateCron(expression)
     if (error) throw new Error(error)
+    const next = nextCronDate(expression)
+    if (!next) throw new Error('Cron 表达式没有可执行的日期，请检查日期与月份的搭配')
     Object.assign(schedule, {
       schedule_at: null,
       schedule_cron: expression,
       interval_minutes: null,
-      next_run_at: nextCronDate(expression)?.toISOString() ?? null,
+      next_run_at: next.toISOString(),
       status: previous.status === 'running' ? 'running' : 'scheduled',
     })
     return schedule
@@ -192,9 +220,11 @@ export function rescheduleAfterRun(task) {
   if (!task.enabled) return { next_run_at: null, status: 'draft' }
   if (task.schedule_type === 'once') return { next_run_at: null, status: 'completed' }
   if (task.schedule_type === 'cron') {
+    const next = nextCronDate(task.schedule_cron)
     return {
-      next_run_at: nextCronDate(task.schedule_cron)?.toISOString() ?? null,
-      status: 'scheduled',
+      next_run_at: next?.toISOString() ?? null,
+      // 无法计算的 cron 明确标记失败，避免状态停在 scheduled 却永不触发。
+      status: next ? 'scheduled' : 'failed',
     }
   }
   if (task.schedule_type === 'interval') {

@@ -2,8 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-const MAX_FILE_BYTES = 128 * 1024 * 1024
-const MAX_TOTAL_BYTES = 256 * 1024 * 1024
+// 与 api.js 的请求体上限（128MB）对齐：Base64 上传会膨胀约 1.34 倍，
+// 文本参考文件保存时还会转义进 JSON（最坏约 2 倍体积），单文件与合计上限
+// 按 48MB 控制，保证上传与保存请求都不会超过 128MB 请求体限制。
+const MAX_FILE_BYTES = 48 * 1024 * 1024
+const MAX_TOTAL_BYTES = 48 * 1024 * 1024
 const MAX_FILES = 2000
 const TTL_MS = 24 * 60 * 60 * 1000
 const UPLOAD_ID = /^u_[a-z0-9]{8}$/
