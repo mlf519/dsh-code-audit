@@ -95,9 +95,9 @@ function validateTaskFields(store, input, current) {
     : input.subagent_audit === undefined
       ? Boolean(current.subagent_audit)
       : Boolean(input.subagent_audit)
-  // 精简输出默认开启；关闭后按原提示词完整输出。
+  // 精简输出默认关闭；开启后只输出必要结论，关闭时按原提示词完整输出。
   const conciseOutput = input.concise_output === undefined
-    ? (current.concise_output ?? true)
+    ? (current.concise_output ?? false)
     : Boolean(input.concise_output)
 
   return {

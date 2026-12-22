@@ -276,25 +276,6 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
   }))
 
   register(defineTool({
-    name: 'code_audit_submit_skill_report',
-    description: '可选：提交一份按 Skill 生成的完整 Markdown 报告，用于插件归档与导出；不替代 Skill 要求的文件产出。',
-    parameters: {
-      content: {
-        type: 'string',
-        description: '按 Skill 要求生成的完整 Markdown 报告内容',
-        required: true,
-      },
-    },
-    output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },
-    async execute(args, exec) {
-      const context = runner.contextForAgent(exec.agent)
-      if (!context) throw new Error('当前不在代码审计运行中，无法提交 Skill 报告')
-      runner.submitSkillReport(context, args.content)
-      return { ok: true }
-    },
-  }))
-
-  register(defineTool({
     name: 'code_audit_report_progress',
     description: '在代码审计过程中上报当前进度：开始、完成或失败某个漏洞类型（或 Skill 审计）。控制台用这些上报显示扫描进度。',
     parameters: {
@@ -345,7 +326,7 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
 
   register(defineTool({
     name: 'code_audit_export_report',
-    description: '导出指定审计任务的报告（markdown、html 或 json），返回报告文件路径。Skill 模式可选标准报告或 Skill 自定义报告。',
+    description: '导出指定审计任务的插件格式标准报告（markdown、html 或 json），返回报告文件路径。',
     parameters: {
       task_id: { type: 'string', description: '任务 ID', required: true },
       format: {
@@ -356,7 +337,7 @@ export async function registerAuditTools(ctx, { store, runner, dataDir, log = ()
       report_type: {
         type: 'string',
         enum: ['standard', 'skill'],
-        description: 'standard 标准审计报告（默认），skill 按 Skill 规定生成的报告',
+        description: '兼容旧版：standard 插件格式标准报告（默认），skill 旧版已归档的 Skill 报告',
       },
     },
     output: { schema: { type: 'json' }, render: (_args, value) => textResult(value) },

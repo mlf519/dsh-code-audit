@@ -415,6 +415,7 @@ async function load({ silent = false } = {}) {
   try {
     const scroll = window.scrollY
     state.data = await api('/state')
+    if (state.models === null) await ensureModels()
     renderAll()
     if (silent) window.scrollTo(0, scroll)
     state.lastRender = Date.now()
@@ -856,8 +857,7 @@ function renderSettings() {
           <div class="field full"><label>子 agent 审计参数</label><div class="hint">并发上限仅在提示词审计任务开启「多子 agent 审计」时生效；无活动超时对提示词多 agent 与 Skill 模式都生效。子 agent 失败由主对话负责重试一次，两次均失败则标记「审计失败」。</div></div>
           <div class="field"><label>子 agent 并发上限</label><input type="number" min="1" max="20" step="1" name="subagentMaxConcurrent" value="${esc(settings.subagentMaxConcurrent ?? 3)}"><div class="hint">单个审计主对话同时运行的前台子 agent 数量，超出的子 agent 排队执行。</div></div>
           <div class="field"><label>子 agent 无活动超时（分钟）</label><input type="number" min="0" max="1440" step="1" name="subagentTimeoutMinutes" value="${esc(settings.subagentTimeoutMinutes ?? 30)}"><div class="hint">子 agent 超过该时长没有任何会话活动会被中断并标记失败，供主对话重试或上报失败；0 表示不启用。</div></div>
-          <div class="field"><label>默认模型服务商（可选）</label><input name="defaultProvider" placeholder="例如 deepseek" value="${esc(settings.defaultProvider ?? '')}"><div class="hint">留空使用 DSH 默认模型。</div></div>
-          <div class="field"><label>默认模型（可选）</label><input name="defaultModel" placeholder="例如 deepseek-chat" value="${esc(settings.defaultModel ?? '')}"></div>
+          ${settingsModelFieldsHtml(state.models ?? [], settings)}
           <div class="full"><button class="btn primary" type="submit">保存设置</button></div>
         </form>
       </div>
@@ -1103,6 +1103,13 @@ function bindPanelExtras() {
   }
   if (state.tab === 'settings') {
     const form = document.getElementById('settings-form')
+    const providerSelect = form?.querySelector('#settings-provider')
+    const modelSelect = form?.querySelector('#settings-model')
+    providerSelect?.addEventListener('change', () => {
+      const previous = modelSelect.value
+      modelSelect.innerHTML = modelOptionsHtml((state.models ?? []).filter(model => model.id), providerSelect.value, previous, '使用 DSH 默认模型')
+      if (![...modelSelect.options].some(option => option.value === previous)) modelSelect.value = ''
+    })
     form?.addEventListener('submit', async event => {
       event.preventDefault()
       const data = new FormData(form)
@@ -1160,7 +1167,7 @@ function modelFieldHtml(models, task) {
     <div class="field"><label>模型</label><select name="model" id="task-model">${modelOptionsHtml(usable, provider, selectedModel)}</select><div class="hint">列表来自客户端已配置的模型，留空使用全局默认。</div></div>`
 }
 
-function modelOptionsHtml(models, provider, selected) {
+function modelOptionsHtml(models, provider, selected, emptyLabel = '使用全局默认') {
   const list = provider ? models.filter(model => model.provider === provider) : models
   const seen = new Set()
   const options = list
@@ -1169,7 +1176,27 @@ function modelOptionsHtml(models, provider, selected) {
   if (selected && !list.some(model => model.id === selected)) {
     options.unshift(`<option value="${esc(selected)}" selected>${esc(selected)}（当前配置）</option>`)
   }
-  return `<option value="">使用全局默认</option>${options.join('')}`
+  return `<option value="">${esc(emptyLabel)}</option>${options.join('')}`
+}
+
+function settingsModelFieldsHtml(models, settings) {
+  const usable = models.filter(model => model.id)
+  const provider = settings.defaultProvider ?? ''
+  const selectedModel = settings.defaultModel ?? ''
+  if (usable.length === 0) {
+    return `<div class="field"><label>默认模型服务商（可选）</label><input name="defaultProvider" placeholder="例如 deepseek" value="${esc(provider)}"><div class="hint">未获取到客户端模型列表，可手动填写；留空使用 DSH 默认模型。</div></div>
+      <div class="field"><label>默认模型（可选）</label><input name="defaultModel" placeholder="例如 deepseek-chat" value="${esc(selectedModel)}"></div>`
+  }
+  const providers = new Map()
+  for (const model of usable) if (!providers.has(model.provider)) providers.set(model.provider, model.providerName || model.provider)
+  const providerOptions = [...providers.entries()]
+    .map(([id, name]) => `<option value="${esc(id)}" ${provider === id ? 'selected' : ''}>${esc(name)}</option>`)
+    .join('')
+  const currentProvider = provider && !providers.has(provider)
+    ? `<option value="${esc(provider)}" selected>${esc(provider)}（当前配置）</option>`
+    : ''
+  return `<div class="field"><label>默认模型服务商（可选）</label><select name="defaultProvider" id="settings-provider"><option value="">使用 DSH 默认模型</option>${currentProvider}${providerOptions}</select><div class="hint">留空使用 DSH 默认模型。</div></div>
+    <div class="field"><label>默认模型（可选）</label><select name="defaultModel" id="settings-model">${modelOptionsHtml(usable, provider, selectedModel, '使用 DSH 默认模型')}</select></div>`
 }
 
 async function openTaskModal(task) {
@@ -1179,7 +1206,7 @@ async function openTaskModal(task) {
   const auditMode = task?.audit_mode === 'skill' ? 'skill' : 'prompts'
   const skills = state.data.skills
   const subagentAudit = task?.subagent_audit === true
-  const conciseOutput = task?.concise_output !== false
+  const conciseOutput = task?.concise_output === true
   const currentSkillId = task?.skill_id ?? ''
   const enabledSkills = skills.filter(skill => skill.enabled)
   const currentSkillAvailable = enabledSkills.some(skill => skill.id === currentSkillId)
@@ -1264,7 +1291,7 @@ async function openTaskModal(task) {
           <span class="switch-text switch-left">开启</span>
           <span class="switch-text switch-right">关闭</span>
         </button>
-        <div class="hint">默认开启：要求主对话和子 agent 只输出必要结论，不复述代码和工具结果，长内容写入文件。关闭后按原提示词完整输出。</div>
+        <div class="hint">默认关闭：开启后要求主对话和子 agent 只输出必要结论，不复述代码和工具结果，长内容写入文件；关闭后按原提示词完整输出。</div>
       </div>
       <div class="field"><label>调度方式</label><select name="schedule_type">
         ${Object.entries(LABELS.schedule).map(([value, label]) => `<option value="${value}" ${scheduleType === value ? 'selected' : ''}>${label}</option>`).join('')}

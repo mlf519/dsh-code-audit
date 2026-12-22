@@ -130,7 +130,7 @@ export class AuditStore {
     this.ensureColumn('tasks', 'audit_mode', "TEXT NOT NULL DEFAULT 'prompts'")
     this.ensureColumn('tasks', 'skill_id', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('tasks', 'subagent_audit', 'INTEGER NOT NULL DEFAULT 0')
-    this.ensureColumn('tasks', 'concise_output', 'INTEGER NOT NULL DEFAULT 1')
+    this.ensureColumn('tasks', 'concise_output', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('skills', 'skill_md', "TEXT NOT NULL DEFAULT ''")
     this.ensureColumn('skills', 'references_json', "TEXT NOT NULL DEFAULT '[]'")
     this.ensureColumn('skills', 'manifest_json', "TEXT NOT NULL DEFAULT '{}'")
@@ -492,7 +492,7 @@ export class AuditStore {
       input.audit_mode === 'skill' ? 'skill' : 'prompts',
       input.skill_id ?? '',
       input.subagent_audit ? 1 : 0,
-      input.concise_output === false ? 0 : 1,
+      input.concise_output === true ? 1 : 0,
       input.status ?? 'draft',
       input.schedule_type ?? 'manual',
       input.schedule_at ?? null,

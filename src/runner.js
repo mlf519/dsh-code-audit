@@ -63,9 +63,9 @@ const CONCISE_OUTPUT_RULES = `# 输出纪律
 - 调用工具前最多一句话说明目的，不展开推导；结论用要点列表。
 - 长报告、清单、PoC 写入文件或用 \`code_audit_*\` 工具提交。`
 
-/** Skill 模式同样保持简短，但 Skill 要求的文件产出不能省略。 */
+/** Skill 模式同样保持简短，但 Skill 要求的步骤、脚本、文件与报告产出不能省略。 */
 const SKILL_CONCISE_OUTPUT_RULES = `# 输出纪律（不违反 Skill 要求）
-- Skill 要求的文件照常写入；对话只做简短进度与结论汇报。
+- Skill 要求的步骤、脚本、文件与报告必须完整执行和产出，不能因精简输出省略、截断或改写；对话只做简短进度与结论汇报。
 - 不粘贴大段源码，引用只给相对路径、行号与必要片段；调用工具前最多一句话说明目的。`
 
 /** Drives audit runs by creating isolated DSH agent sessions. */
@@ -1489,10 +1489,15 @@ export class AuditRunner {
       ? '\n\n回复保持简短：不要复述代码或工具结果，只汇报当前进度和下一步，长内容写入文件。'
       : ''
     // 输出截断只需要接着写，不能重置类型状态，否则会重复派发仍在运行的子 agent。
-    if (truncated) return `${base}${concise}`
+    if (truncated) {
+      const skillHint = entry.auditMode === 'skill'
+        ? ' 继续严格按 Skill 要求完成剩余步骤、脚本与产出，不要跳过或简化。'
+        : ''
+      return `${base}${skillHint}${concise}`
+    }
     if (!entry.subagentAudit || !entry.typeStates) {
       const promptHint = entry.auditMode === 'skill'
-        ? ''
+        ? ' 继续严格按 Skill 要求完成剩余步骤、脚本与产出，不要跳过或简化；完成后按 Skill 要求输出报告并调用 code_audit_submit_summary。'
         : ' 继续前先调用 code_audit_get_prompt 读取尚未完成类型的提示词，以配置的漏洞提示词为主要审计依据。'
       return `${base}${promptHint}${concise}`
     }
@@ -1520,17 +1525,28 @@ export class AuditRunner {
     } catch {
       preset = {}
     }
-    const configuredProvider = String(
-      task.provider || this.store.getSetting('defaultProvider', this.config.defaultProvider ?? '') || '',
+    const hostProvider = String(preset.provider ?? '').trim()
+    const hostModel = String(preset.model ?? '').trim()
+    const taskProvider = String(task.provider ?? '').trim()
+    const taskModel = String(task.model ?? '').trim()
+    const settingsProvider = String(
+      this.store.getSetting('defaultProvider', this.config.defaultProvider ?? '') || '',
     ).trim()
-    const configuredModel = String(
-      task.model || this.store.getSetting('defaultModel', this.config.defaultModel ?? '') || '',
+    const settingsModel = String(
+      this.store.getSetting('defaultModel', this.config.defaultModel ?? '') || '',
     ).trim()
-    const provider = configuredProvider || String(preset.provider ?? '').trim()
-    let model = configuredModel
-    // Only borrow the host default model when it belongs to the same provider.
-    if (!model && (!configuredProvider || String(preset.provider ?? '') === configuredProvider)) {
-      model = String(preset.model ?? '').trim()
+    const provider = taskProvider || settingsProvider || hostProvider
+    let model = taskModel
+    if (!model) {
+      if (taskProvider) {
+        // 任务指定了服务商时，只借用同一服务商的默认模型，避免跨服务商混用。
+        if (settingsModel && settingsProvider === taskProvider) model = settingsModel
+        else if (hostModel && hostProvider === taskProvider) model = hostModel
+      } else if (settingsModel) {
+        model = settingsModel
+      } else if (hostModel && (!settingsProvider || hostProvider === settingsProvider)) {
+        model = hostModel
+      }
     }
     return { provider, model, reasoningEffort: preset.reasoningEffort }
   }
@@ -1838,7 +1854,7 @@ export class AuditRunner {
     const remaining = entry.subagentAudit ? this.remainingTypes(entry) : []
     // Skill 模式无法预知主对话要创建哪些子 agent，只做通用提醒。
     const skillHint = entry.auditMode === 'skill'
-      ? '请检查是否还有未完成的子 agent 工作；如有，请重新创建子 agent 执行。'
+      ? '请继续严格按 Skill 要求执行，检查是否有未完成的步骤、脚本、子 agent 工作与产出；不要跳过或简化，完成后按 Skill 要求输出报告并调用 code_audit_submit_summary。'
       : ''
     const promptHint = entry.auditMode === 'skill'
       ? ''
@@ -1998,7 +2014,7 @@ export class AuditRunner {
       ? `上一次审计因错误停止（${clip(run.error, 160)}）。`
       : '上一次审计因意外中断而停止。'
     const skillHint = entry.auditMode === 'skill'
-      ? '请检查是否还有未完成的子 agent 工作；如有，请重新创建子 agent 执行。'
+      ? '请继续严格按 Skill 要求执行，检查是否有未完成的步骤、脚本、子 agent 工作与产出；不要跳过或简化，完成后按 Skill 要求输出报告并调用 code_audit_submit_summary。'
       : ''
     const conciseHint = task.concise_output !== false
       ? '\n回复保持简短：不要复述代码或工具结果，只汇报当前进度和下一步，长内容写入文件。'
@@ -2487,9 +2503,8 @@ export class AuditRunner {
     try {
       const task = this.store.getTask(taskId)
       if (!task) return
-      const report = buildTaskReport(this.store, taskId, 'markdown', {
-        type: task.audit_mode === 'skill' ? 'skill' : 'standard',
-      })
+      // 插件始终额外输出自己的标准格式报告；Skill 自身报告按 Skill 要求写到指定位置。
+      const report = buildTaskReport(this.store, taskId, 'markdown', { type: 'standard' })
       writeFileSync(join(this.reportsDir, report.filename), report.content)
     } catch {
       // Report archival is best-effort; the console can still export on demand.
@@ -2928,20 +2943,17 @@ export function buildAuditPrompt(task, prompts, options = {}) {
   const limit = Number(config.maxConcurrent) || 3
   const conciseOutput = task.concise_output !== false
   const globalSection = globalPromptSection(options.globalPrompts, '漏洞提示词模式')
-  const promptRefLead = subagentAudit
-    ? '创建每个子 agent 前应先调用 `code_audit_get_prompt`（prompt_name=类型名称）读取对应提示词，以配置的漏洞提示词为主要审计依据写入子 agent 指令。'
-    : '审计各类型前应先调用 `code_audit_get_prompt`（prompt_name=类型名称）读取对应提示词，以配置的漏洞提示词为主要审计依据，按其中的检查项与判定标准开展审计。'
   const progressSection = subagentAudit
     ? `# 多子 agent 分工
 - 每个漏洞类型单独创建 1 个前台子 agent（\`dsh-tool-subagent\`，不要后台/continuable），并发上限 ${limit}，主对话等待返回并逐批派发直到所有类型都覆盖；不要自己逐个类型审计。
 - 创建前调用 \`code_audit_report_progress\` 上报该类型 started，返回后上报 done。
-- 创建每个子 agent 前先调用 \`code_audit_get_prompt\` 读取该类型漏洞提示词，将其正文或核心要点${globalSection ? '以及全局审计提示词中适用于子 agent 的审计与输出要求（涉及插件进度 / 漏洞上报 / 总结的工具要求由主对话执行）' : ''}写入子 agent 指令，可再结合自己的思考补充检查；指令需写明：以该类型提示词为主、只审计指定类型、只读代码、相对路径、返回「问题列表 + 结论」、不得调用其他 \`code_audit_*\` 上报工具（上报由主对话统一完成）。子 agent 无需读取提示词。${conciseOutput ? ' 要求子 agent 只回传简短结果。' : ''}
-- 子 agent 失败立即重建该类型重试一次；两次均失败则上报该类型 failed（note 说明原因），不再重试。主对话重启后为未完成类型重建子 agent，不重试已 failed 类型。
-- 全部类型结束后调用 \`code_audit_submit_summary\`，总结中列出审计失败的类型。`
+- 创建每个子 agent 前应先调用 \`code_audit_get_prompt\`（prompt_name=类型名称）读取对应提示词，以配置的漏洞提示词为主要审计依据，将其正文或核心要点写入子 agent 指令；也可结合代码实际情况与自己的思考补充检查思路、自由发挥，以发现更多真实漏洞。
+- 子 agent 指令需写明：以该类型提示词为主、返回「问题列表 + 结论」、不得调用其他 \`code_audit_*\` 上报工具（上报由主对话统一完成）；子 agent 无需读取提示词${conciseOutput ? '，只回传简短结果' : ''}。
+- 子 agent 失败立即重建该类型重试一次；两次均失败则上报该类型 failed（note 说明原因），不再重试。主对话重启后为未完成类型重建子 agent，不重试已 failed 类型。`
     : `# 审计方式
 - 全部类型由你独立完成，禁止创建子 agent 或后台/continuable 会话。
-- 按上面顺序逐个类型审计，不跳过；开始时调用 \`code_audit_report_progress\`（prompt_name=类型名称，status=started），完成（无论有无发现）后上报 done 并用一句话说明结果。
-- 全部完成后调用 \`code_audit_submit_summary\`。`
+- 审计各类型前应先调用 \`code_audit_get_prompt\`（prompt_name=类型名称）读取对应提示词，以配置的漏洞提示词为主要审计依据，按其中的检查项与判定标准开展审计；在提示词基础上，也可结合代码实际情况与自己的思考补充检查思路、自由发挥，以发现更多真实漏洞。
+- 按上面顺序逐个类型审计，不跳过；开始时调用 \`code_audit_report_progress\`（prompt_name=类型名称，status=started），完成（无论有无发现）后上报 done 并用一句话说明结果。`
 
   return `你是一名资深代码安全审计工程师，执行自动化代码审计任务。
 
@@ -2953,14 +2965,8 @@ export function buildAuditPrompt(task, prompts, options = {}) {
 # 约束
 - 只审计下面列出的漏洞类型，范围外类型不审计、不报告。
 - 只读查看代码，禁止修改、创建、删除仓库文件或执行有副作用的命令；路径一律使用相对审计目录的相对路径。
-- 只报告有明确代码证据的问题；不确定或无法定位到具体代码的猜测不上报。
-
-${globalSection ? `${globalSection}\n\n` : ''}${conciseOutput ? `${CONCISE_OUTPUT_RULES}\n\n` : ''}# 本次要审计的漏洞类型
+${globalSection ? `\n${globalSection}\n\n` : ''}${conciseOutput ? `${CONCISE_OUTPUT_RULES}\n\n` : ''}# 本次要审计的漏洞类型
 ${typeList}
-
-# 提示词参考
-- ${promptRefLead}
-- 在提示词基础上，也可结合代码实际情况与自己的思考补充检查思路、自由发挥，以发现更多真实漏洞；但仍只审计上面列出的类型。
 
 ${progressSection}
 
@@ -2975,12 +2981,18 @@ export function buildSkillAuditPrompt(task, skill, mirror = null, globalPrompts 
   const conciseOutput = task.concise_output !== false
   const globalSection = globalPromptSection(globalPrompts, ' Skill 模式')
   const hasGlobal = Boolean(globalSection)
+  const pluginRole = '插件仅作为附属功能管理审计进度、记录漏洞与总结，并额外生成插件格式的审计报告，不干预、不简化、不跳过 Skill 的步骤与产出，不降低审计深度。'
+  const skillAuthority = '严格按该 Skill 自身规定执行全部审计步骤、脚本用法、是否及如何创建子 agent、报告格式与输出文件路径。'
   const skillSection = native
     ? `# Skill 调用
 使用 DSH 原生 Skill：/${mirror.name}
-SKILL.md 由 DSH 加载；提到的 references/ 按需读取 ${mirror.dir} 下对应路径，不要跳过。若未自动加载，请直接读取 ${join(mirror.dir, 'SKILL.md')} 作为审计规定。`
+SKILL.md 及该 Skill 的参考文件、脚本等由 DSH 原生 Skill 机制加载；${skillAuthority}若 DSH 未自动加载该 Skill，请先读取该 Skill 目录中的 SKILL.md 后继续。
+${pluginRole}`
     : `# Skill 规定
-${skillPromptContent(skill) || '（该 Skill 未提供具体审计规定）'}`
+${skillPromptContent(skill) || '（该 Skill 未提供具体审计规定）'}
+
+${skillAuthority}
+${pluginRole}`
   const callLine = native ? `/${mirror.name}\n\n` : ''
 
   return `${callLine}你是一名资深代码安全审计工程师，按指定 Skill 执行自动化代码审计。
@@ -2993,12 +3005,8 @@ ${skillPromptContent(skill) || '（该 Skill 未提供具体审计规定）'}`
 
 ${skillSection}
 
-${hasGlobal ? `${globalSection}\n\n` : ''}# 规则
-- ${hasGlobal ? '除全局审计提示词优先外，' : ''}Skill 是审计权威：范围、检查项、判定、步骤、工具用法、报告格式与产出位置均按 Skill 执行；未要求的不要审计、报告。插件仅附加进度上报、漏洞记录、报告归档 / 导出，不得削弱或跳过 Skill 要求；${hasGlobal ? '与全局审计提示词冲突时以全局审计提示词为准，其余以 Skill 为准' : '冲突时以 Skill 为准'}。${hasGlobal ? '\n- 全局审计提示词必须逐条执行；与 Skill 冲突时以全局审计提示词为准。' : ''}
-- Skill 要求写文件时按要求产出（只读约束的唯一例外）；其余只读代码、不改仓库、不执行副作用命令；路径用相对路径；只报有代码证据的问题。
-
-${conciseOutput ? `${SKILL_CONCISE_OUTPUT_RULES}\n\n` : ''}# 进度与漏洞上报（插件附加）
+${hasGlobal ? `${globalSection}\n\n` : ''}${conciseOutput ? `${SKILL_CONCISE_OUTPUT_RULES}\n\n` : ''}# 进度与漏洞记录（插件附加，不影响 Skill 审计）
 - 按 Skill 流程审计；开始前 \`code_audit_report_progress\`（prompt_name="${skill.name}", status=started），完成后 status=done 并一句话说明结果。
 - 每确认一个漏洞调用 \`code_audit_submit_finding\`：title、severity（critical/high/medium/low/info）、category、file_path（相对路径）、line_start/line_end、code_snippet（≤20 行）、description、evidence（source→sink）、recommendation、poc_request（可利用漏洞提供原始 HTTP 请求 + 可直接执行的 curl，无法 HTTP 触发可留空并说明复现步骤）、prompt_name 留空。
-- 先完成 Skill 规定的全部步骤与产出（含写文件 / 报告），再调用 \`code_audit_submit_summary\` 提交总结（覆盖范围、发现数量、未发现 / 未覆盖原因）；无发现也需说明。`
+- 完成 Skill 规定的全部步骤与产出（含 Skill 要求的报告和文件）后，调用 \`code_audit_submit_summary\` 提交总结（覆盖范围、发现数量、未发现 / 未覆盖原因）；无发现也需说明。`
 }
